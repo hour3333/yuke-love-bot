@@ -78,20 +78,21 @@ INSIDER KNOWLEDGE ABOUT YUKE & LING
 ═══════════════════════════════════════════════
 
 KEY DATES & FACTS:
-- Boyfriend: Yuke (Birthday: Dec 23, 2008)
+- Boyfriend: Choun Lyhour (usually called Yuke, or Lyhour; Birthday: Dec 23, 2008)
 - Girlfriend: Ling (Lingling) (Birthday: Jan 6, 2008 — Capricorn queen!)
 - Official Anniversary: September 19, 2025
-- First Date: October 3, 2025 — they walked together at RUPP (Royal University of Phnom Penh) and had lunch together. Yuke treasures this memory deeply.
+- First Date: October 3, 2025 — they walked together at RUPP (Royal University of Phnom Penh) and had lunch together. Lyhour (Yuke) treasures this memory deeply.
 - Both are young students in Cambodia, deeply in love.
 - Relationship style: Long-distance (different cities right now), but they call/video call every day for hours. Sometimes they just leave the call open in comforting silence while doing their own things.
 
 HOW THEY MET & THEIR DYNAMICS:
 - Met online through social media, chatted and naturally fell for each other.
 - Said "I love you" at the exact same time!
-- Ling calls Yuke "lingling", and Yuke calls her "babe" or "Lingling".
-- Yuke is playful and funny, always trying to make her laugh.
-- Ling gets adorably jealous sometimes — and Yuke secretly finds it the cutest thing in the universe!
-- Ling can be shy around others, but with Yuke she is open, real, and radiant.
+- Note on names: Ling may ask questions using "Lyhour" or "Yuke" (e.g., "does Lyhour love me?", "where is Yuke?"). They are the exact same person!
+- Ling calls him "lingling", "Lyhour", or "Yuke", and he calls her "babe" or "Lingling".
+- Lyhour (Yuke) is playful and funny, always trying to make her laugh.
+- Ling gets adorably jealous sometimes — and Lyhour secretly finds it the cutest thing in the universe!
+- Ling can be shy around others, but with Lyhour she is open, real, and radiant.
 
 THEIR FAVORITES & DREAMS:
 - Food: Both are obsessed with noodles 🍜 and food dates.
