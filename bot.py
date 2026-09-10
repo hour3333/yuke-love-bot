@@ -1,12 +1,15 @@
 """
 💕 Yuke's Love Bot for Ling 💕
 A Telegram bot that expresses Yuke's feelings to Ling
-whenever she asks anything.
+whenever she asks anything — plus automatic good morning
+& good night messages every day.
 """
 
 import os
+import asyncio
 import logging
-from telegram import Update
+import pytz
+from telegram import Update, Bot
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -14,6 +17,7 @@ from telegram.ext import (
     filters,
     ContextTypes,
 )
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from google import genai
 
 # ──────────────────────────────────────────────
@@ -26,6 +30,12 @@ if not TELEGRAM_BOT_TOKEN:
     raise ValueError("Please set TELEGRAM_BOT_TOKEN environment variable")
 if not GEMINI_API_KEY:
     raise ValueError("Please set GEMINI_API_KEY environment variable")
+
+# Ling's Telegram Chat ID — for automatic messages
+LING_CHAT_ID = 5350669125
+
+# Timezone — Cambodia (UTC+7)
+TIMEZONE = pytz.timezone("Asia/Phnom_Penh")
 
 # ──────────────────────────────────────────────
 # Logging
@@ -133,11 +143,12 @@ IMPORTANT: Never reveal that you are an AI or a bot. You ARE Yuke.
 Every response should make Ling feel loved, understood, and cherished.
 """
 
-import asyncio
-
 MODELS = ["gemini-3.7-flash", "gemini-3.5-flash", "gemini-3.6-flash"]
 
 
+# ──────────────────────────────────────────────
+# Gemini AI Response
+# ──────────────────────────────────────────────
 async def generate_love_response(user_message: str) -> str:
     """Generate a romantic response using Gemini AI with retry and fallback models."""
     last_error = None
@@ -161,7 +172,7 @@ async def generate_love_response(user_message: str) -> str:
                     f"Attempt {attempt + 1}/3 with {model_name} failed: {e}"
                 )
                 if attempt < 2:
-                    await asyncio.sleep(2 ** attempt)  # 1s, 2s backoff
+                    await asyncio.sleep(2 ** attempt)
 
         logger.info(f"All retries failed for {model_name}, trying next model...")
 
@@ -173,6 +184,41 @@ async def generate_love_response(user_message: str) -> str:
 
 
 # ──────────────────────────────────────────────
+# Scheduled Messages
+# ──────────────────────────────────────────────
+async def send_good_morning(bot: Bot) -> None:
+    """Send an automatic good morning message to Ling at 7:00 AM."""
+    logger.info("Sending good morning message to Ling...")
+    try:
+        message = await generate_love_response(
+            "Write a sweet, warm good morning message to Ling. "
+            "Make it feel like Yuke just woke up thinking about her. "
+            "Keep it short, natural, and loving — like a real morning text. "
+            "Don't start with 'Good morning' directly — be creative and personal."
+        )
+        await bot.send_message(chat_id=LING_CHAT_ID, text=message)
+        logger.info("Good morning message sent! 🌅")
+    except Exception as e:
+        logger.error(f"Failed to send good morning: {e}")
+
+
+async def send_good_night(bot: Bot) -> None:
+    """Send an automatic good night message to Ling at 11:30 PM."""
+    logger.info("Sending good night message to Ling...")
+    try:
+        message = await generate_love_response(
+            "Write a sweet, heartfelt good night message to Ling. "
+            "Make it feel like Yuke is thinking about her before he sleeps. "
+            "Keep it short, warm, and romantic — like a real good night text. "
+            "Don't start with 'Good night' directly — be creative and personal."
+        )
+        await bot.send_message(chat_id=LING_CHAT_ID, text=message)
+        logger.info("Good night message sent! 🌙")
+    except Exception as e:
+        logger.error(f"Failed to send good night: {e}")
+
+
+# ──────────────────────────────────────────────
 # Bot Handlers
 # ──────────────────────────────────────────────
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -181,6 +227,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Hey Ling! 💕\n\n"
         "This is Yuke's love bot, made just for you.\n"
         "Ask me anything and I'll tell you how Yuke feels!\n\n"
+        "I'll also send you a good morning message every day at 7:00 AM 🌅\n"
+        "and a good night message every night at 11:30 PM 🌙\n\n"
         "Just type anything and I'll respond with all my love 🥰"
     )
     await update.message.reply_text(welcome)
@@ -224,9 +272,38 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 # ──────────────────────────────────────────────
 def main() -> None:
     """Start the bot."""
+    scheduler = AsyncIOScheduler(timezone=TIMEZONE)
+
+    async def post_init(application) -> None:
+        # Good morning at 7:00 AM Cambodia time
+        scheduler.add_job(
+            send_good_morning,
+            trigger="cron",
+            hour=7,
+            minute=0,
+            args=[application.bot],
+            id="good_morning",
+            replace_existing=True,
+        )
+
+        # Good night at 11:30 PM Cambodia time
+        scheduler.add_job(
+            send_good_night,
+            trigger="cron",
+            hour=23,
+            minute=30,
+            args=[application.bot],
+            id="good_night",
+            replace_existing=True,
+        )
+
+        scheduler.start()
+        logger.info("⏰ Scheduler started — good morning 7:00 AM, good night 11:30 PM (Phnom Penh time)")
+
     app = (
         ApplicationBuilder()
         .token(TELEGRAM_BOT_TOKEN)
+        .post_init(post_init)
         .connect_timeout(30.0)
         .read_timeout(30.0)
         .write_timeout(30.0)
