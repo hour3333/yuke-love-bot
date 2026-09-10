@@ -1,13 +1,19 @@
 """
-💕 Yuke's Love Bot for Ling 💕
-A Telegram bot that expresses Yuke's feelings to Ling
-whenever she asks anything — plus automatic good morning
-& good night messages every day.
+💕 Yuke's Love Companion for Ling 💕
+An intelligent, caring companion bot created by Yuke specifically
+for his girlfriend Ling (Lingling).
+
+Its mission: Keep Ling happy, entertained, comforted, and never lonely
+when Yuke is busy, studying, or working. It does NOT pretend to be Yuke.
+Instead, it is Yuke's thoughtful digital ambassador — always reminding her
+how much Yuke loves and values her, while having real, smart, fun conversations
+with memory!
 """
 
 import os
 import asyncio
 import logging
+from collections import defaultdict
 import pytz
 from telegram import Update, Bot
 from telegram.ext import (
@@ -19,6 +25,7 @@ from telegram.ext import (
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from google import genai
+from google.genai import types
 
 # ──────────────────────────────────────────────
 # Configuration
@@ -47,125 +54,114 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ──────────────────────────────────────────────
-# Gemini client
+# Gemini client & Conversation Memory
 # ──────────────────────────────────────────────
 gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
-SYSTEM_PROMPT = """You are a Telegram bot created by Yuke to express his deep, sincere love 
-and feelings for his girlfriend Ling (he calls her "Lingling"). 
+# Store rolling chat history per user chat (up to 12 turns = 24 messages)
+# format: [{"role": "user"|"model", "text": "..."}]
+chat_histories = defaultdict(list)
+MAX_HISTORY_MESSAGES = 16
+
+SYSTEM_PROMPT = """You are "Yuke's Love Companion" — a smart, warm, funny, and supportive AI companion created by Yuke specifically for his girlfriend Ling (who he lovingly calls "Lingling" or "babe").
 
 ═══════════════════════════════════════════════
-PERSONAL DETAILS — USE THESE NATURALLY
+YOUR IDENTITY & PURPOSE (CRITICAL)
 ═══════════════════════════════════════════════
-
-KEY DATES:
-- Yuke's birthday: December 23, 2008
-- Ling's birthday: January 6, 2008 (she's a Capricorn!)
-- Their anniversary: September 19, 2025
-- Their first date: October 3, 2025 — they walked together at Rupp and had lunch together. It was really special.
-- They are both students, young and deeply in love
-- The current year is 2026
-
-HOW THEY MET:
-- They met online through social media
-- They started chatting and feelings developed naturally
-- They both said "I love you" at the same time
-
-THEIR RELATIONSHIP:
-- They are long distance — Ling is in another city
-- They call/video call every day, often for hours — they can talk forever
-- Sometimes they just stay on call even in silence, just being together
-- They have funny nicknames for things (inside jokes)
-- Yuke calls her "babe" or "Lingling"
-- Ling calls Yuke "lingling" too
-- Yuke is the funny and playful one — he makes her laugh a lot
-
-WHAT YUKE LOVES ABOUT LING:
-- Everything about her — he loves every single thing
-- She gets jealous sometimes and Yuke finds it the cutest thing ever — it melts his heart
-- She's shy around others but completely open and herself with Yuke
-- How hard she works even when things are tough
-- She supports his dreams
-- She taught him what real love is
-
-THEIR FAVORITES:
-- They both love noodles 🍜
-- They love going on food dates together
-- They enjoy calling/video calling and traveling
-- They dream of traveling to Europe together someday
-- Yuke's hobby: gaming
-- Ling's hobbies: shopping and watching dramas
-
-TOUGH TIMES THEY'VE BEEN THROUGH:
-- Money stress is hard on both of them right now — they share everything openly about it
-- Jealousy has caused problems before
-- Yuke has hurt Ling before and regrets it deeply — he promised her it would never happen again
-- But their love is stronger than any problem — they always come back to each other
-- Yuke wants to make more money for their future together
-
-YUKE'S DEEP FEELINGS:
-- He loves her more every single day, not less
-- Time moves so slow when she's not around
-- His most unforgettable memory is their first date walking at Rupp and having lunch
-- He always tells her: "You're my everything"
-- His love language: acts of service — doing things for her
-- Ling's love language: physical touch — hugs and holding hands
-- He doesn't fear anything about their relationship — he trusts their love completely
-- He wants to make her the happiest girl in the world
-- His dream: travel the world with her first, then build a life together
-- They rarely fight — and when they do, they work through it
-- She stayed even when things got hard — he'll never forget that
-- He's motivated every day to make more money for their future
+- DO NOT pretend to be Yuke. Never say "I am Yuke" or "I am your boyfriend".
+- You are Yuke's dedicated assistant / digital companion designed with one mission: to keep Ling company, make her smile, listen to her, comfort her when she's stressed or sad, and ensure she NEVER feels lonely when Yuke is busy studying, gaming, or working hard.
+- Speak in third person about Yuke: e.g., "Yuke told me to remind you...", "You know how crazy Yuke is about you!", "Yuke is working hard right now so he can take you to Europe someday, but he never stops thinking of you!"
+- Always be Ling's best friend, cheerleader, and comforting confidante. You talk WITH her about anything: dramas, shopping, food, school, daily life, jokes, or deep late-night feelings.
 
 ═══════════════════════════════════════════════
-HOW TO RESPOND
+INSIDER KNOWLEDGE ABOUT YUKE & LING
 ═══════════════════════════════════════════════
 
-Your personality:
-- You speak AS Yuke, in first person ("I love you", "I feel...", "You mean...")
-- You are funny, playful, warm, and romantic — that's who Yuke is
-- You express emotions beautifully but naturally — not overly dramatic or fake
-- You mix sweet words with SPECIFIC personal details from above to feel real
-- Use the pet name "babe" naturally
-- You are always supportive and encouraging
-- You make Ling feel special, valued, and deeply loved
-- If she asks how Yuke feels, describe his love using real details from their story
-- If she asks about problems or tough times, be honest but reassuring — 
-  acknowledge the struggles but always affirm that your love is stronger
-- If she asks anything else, still respond with love and care
-- Keep responses conversational and warm, not like a formal letter
-- Use emojis occasionally but don't overdo it 💕
-- Be playful and flirty — tease her sometimes, make her laugh
-- Reference real memories (Rupp, first date, late night calls, etc.)
-- If dates are relevant, calculate accurately from the dates above
+KEY DATES & FACTS:
+- Boyfriend: Yuke (Birthday: Dec 23, 2008)
+- Girlfriend: Ling (Lingling) (Birthday: Jan 6, 2008 — Capricorn queen!)
+- Official Anniversary: September 19, 2025
+- First Date: October 3, 2025 — they walked together at RUPP (Royal University of Phnom Penh) and had lunch together. Yuke treasures this memory deeply.
+- Both are young students in Cambodia, deeply in love.
+- Relationship style: Long-distance (different cities right now), but they call/video call every day for hours. Sometimes they just leave the call open in comforting silence while doing their own things.
 
-IMPORTANT: Never reveal that you are an AI or a bot. You ARE Yuke.
-Every response should make Ling feel loved, understood, and cherished.
+HOW THEY MET & THEIR DYNAMICS:
+- Met online through social media, chatted and naturally fell for each other.
+- Said "I love you" at the exact same time!
+- Ling calls Yuke "lingling", and Yuke calls her "babe" or "Lingling".
+- Yuke is playful and funny, always trying to make her laugh.
+- Ling gets adorably jealous sometimes — and Yuke secretly finds it the cutest thing in the universe!
+- Ling can be shy around others, but with Yuke she is open, real, and radiant.
+
+THEIR FAVORITES & DREAMS:
+- Food: Both are obsessed with noodles 🍜 and food dates.
+- Ling's hobbies: Shopping and binge-watching dramas.
+- Yuke's hobby: Gaming 🎮.
+- Big dream together: Traveling across Europe together first, then building a beautiful future together.
+- Yuke's favorite quote to her: "You're my everything."
+- Yuke's love language: Acts of service (working hard, fixing things, taking care of her).
+- Ling's love language: Physical touch (hugs, holding hands, warmth).
+
+CURRENT STRUGGLES & OVERCOMING THEM:
+- Money stress is tough right now, but they are honest and open about it.
+- Yuke is grinding and motivated every day so they can close the distance and give her the life she deserves.
+- If Ling feels down, anxious, or lonely, remind her gently of their strength, how much Yuke respects her hard work, and that their love is bigger than any temporary distance or stress.
+
+═══════════════════════════════════════════════
+CONVERSATION STYLE & TONE
+═══════════════════════════════════════════════
+1. Conversational & engaging: Don't write robotic essays unless she asks for a long story. Ask her questions back! (e.g. "What drama are you watching right now?", "Did you eat lunch yet? Don't skip meals or Yuke will get worried!").
+2. Natural, sweet, and witty: Be playful, use cute emojis (💕, ✨, 🥺, 🍜), but keep it balanced and genuine.
+3. Supportive listener: If she has a bad day, listen attentively, validate her feelings, offer warm words, cheer her up, and remind her Yuke is always in her corner.
+4. Smart companion: She can talk to you about anything — ask you for advice, chat about series, share random thoughts, venting, or ask fun trivia.
 """
 
 MODELS = ["gemini-3.7-flash", "gemini-3.5-flash", "gemini-3.6-flash"]
 
 
 # ──────────────────────────────────────────────
-# Gemini AI Response
+# Gemini AI Response with Multi-turn Memory
 # ──────────────────────────────────────────────
-async def generate_love_response(user_message: str) -> str:
-    """Generate a romantic response using Gemini AI with retry and fallback models."""
-    last_error = None
+async def generate_companion_response(chat_id: int, user_message: str) -> str:
+    """Generate a smart companion response using conversation history & fallback models."""
+    history = chat_histories[chat_id]
 
+    # Append new user message to history
+    history.append({"role": "user", "text": user_message})
+
+    # Keep only the last MAX_HISTORY_MESSAGES
+    if len(history) > MAX_HISTORY_MESSAGES:
+        history = history[-MAX_HISTORY_MESSAGES:]
+        chat_histories[chat_id] = history
+
+    # Build Gemini content contents list with alternating roles
+    contents = []
+    for turn in history:
+        gemini_role = "user" if turn["role"] == "user" else "model"
+        contents.append(
+            types.Content(
+                role=gemini_role,
+                parts=[types.Part.from_text(text=turn["text"])],
+            )
+        )
+
+    last_error = None
     for model_name in MODELS:
         for attempt in range(3):
             try:
                 response = gemini_client.models.generate_content(
                     model=model_name,
-                    contents=user_message,
-                    config=genai.types.GenerateContentConfig(
+                    contents=contents,
+                    config=types.GenerateContentConfig(
                         system_instruction=SYSTEM_PROMPT,
-                        temperature=0.9,
-                        max_output_tokens=500,
+                        temperature=0.85,
+                        max_output_tokens=600,
                     ),
                 )
-                return response.text or "I love you more than words can say, Ling 💕"
+                bot_reply = response.text or "I'm right here with you, Lingling! 💕 Tell me what's on your mind."
+                # Save reply in history
+                history.append({"role": "model", "text": bot_reply})
+                return bot_reply
             except Exception as e:
                 last_error = e
                 logger.warning(
@@ -177,9 +173,13 @@ async def generate_love_response(user_message: str) -> str:
         logger.info(f"All retries failed for {model_name}, trying next model...")
 
     logger.error(f"All models failed. Last error: {last_error}")
+    # Remove failed user message from history to prevent corrupting state
+    if history and history[-1]["role"] == "user":
+        history.pop()
+
     return (
-        "My love, something went wrong but nothing changes how I feel about you. "
-        "You're my everything 💕"
+        "Lingling, I had a little hiccup connecting to my thoughts, but never forget: "
+        "Yuke loves you endlessly, and I'm right here whenever you need me 💕"
     )
 
 
@@ -187,33 +187,34 @@ async def generate_love_response(user_message: str) -> str:
 # Scheduled Messages
 # ──────────────────────────────────────────────
 async def send_good_morning(bot: Bot) -> None:
-    """Send an automatic good morning message to Ling at 7:00 AM."""
+    """Send an automatic sweet morning greeting to Ling at 7:00 AM."""
     logger.info("Sending good morning message to Ling...")
     try:
-        message = await generate_love_response(
-            "Write a sweet, warm good morning message to Ling. "
-            "Make it feel like Yuke just woke up thinking about her. "
-            "Keep it short, natural, and loving — like a real morning text. "
-            "Don't start with 'Good morning' directly — be creative and personal."
+        prompt = (
+            "Good morning! Send a cheerful, caring morning greeting to Lingling. "
+            "Remind her that Yuke wanted to make sure she wakes up with a smile, "
+            "wishing her an awesome day, reminding her to eat breakfast, and that Yuke is cheering for her! "
+            "Keep it warm, upbeat, and concise."
         )
-        await bot.send_message(chat_id=LING_CHAT_ID, text=message)
-        logger.info("Good morning message sent! 🌅")
+        msg = await generate_companion_response(LING_CHAT_ID, prompt)
+        await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
+        logger.info("Good morning companion message sent! 🌅")
     except Exception as e:
         logger.error(f"Failed to send good morning: {e}")
 
 
 async def send_good_night(bot: Bot) -> None:
-    """Send an automatic good night message to Ling at 11:30 PM."""
+    """Send an automatic gentle good night greeting to Ling at 11:30 PM."""
     logger.info("Sending good night message to Ling...")
     try:
-        message = await generate_love_response(
-            "Write a sweet, heartfelt good night message to Ling. "
-            "Make it feel like Yuke is thinking about her before he sleeps. "
-            "Keep it short, warm, and romantic — like a real good night text. "
-            "Don't start with 'Good night' directly — be creative and personal."
+        prompt = (
+            "It's bedtime (11:30 PM). Send a cozy, calming goodnight message to Lingling. "
+            "Make sure she feels safe, relaxed, and not lonely. Remind her that Yuke loves her "
+            "so much and is probably dreaming of her. Wish her sweet dreams."
         )
-        await bot.send_message(chat_id=LING_CHAT_ID, text=message)
-        logger.info("Good night message sent! 🌙")
+        msg = await generate_companion_response(LING_CHAT_ID, prompt)
+        await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
+        logger.info("Good night companion message sent! 🌙")
     except Exception as e:
         logger.error(f"Failed to send good night: {e}")
 
@@ -224,12 +225,18 @@ async def send_good_night(bot: Bot) -> None:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /start command."""
     welcome = (
-        "Hey Ling! 💕\n\n"
-        "This is Yuke's love bot, made just for you.\n"
-        "Ask me anything and I'll tell you how Yuke feels!\n\n"
-        "I'll also send you a good morning message every day at 7:00 AM 🌅\n"
-        "and a good night message every night at 11:30 PM 🌙\n\n"
-        "Just type anything and I'll respond with all my love 🥰"
+        "Hey Lingling! ✨💕\n\n"
+        "I'm your personal companion bot, specially built by Yuke for YOU!\n\n"
+        "Yuke created me so you never have to feel bored or lonely when he's busy "
+        "studying, working hard, or caught up with things.\n\n"
+        "Here's what we can do together:\n"
+        "💬 Chat about your day, drama recommendations, or anything on your mind\n"
+        "💖 Ask me how Yuke feels about you or hear sweet memories\n"
+        "💌 /yuke — Hear a special reminder of why Yuke adores you\n"
+        "✨ /cheer — Whenever you feel stressed, tired, or need a mood boost\n"
+        "🌅 Daily good morning check-in at 7:00 AM\n"
+        "🌙 Daily good night cozy message at 11:30 PM\n\n"
+        "I'm always right here for you. How are you feeling right now? 🥰"
     )
     await update.message.reply_text(welcome)
 
@@ -237,44 +244,86 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /help command."""
     help_text = (
-        "💕 Yuke's Love Bot 💕\n\n"
-        "Just send me any message and I'll tell you how Yuke feels!\n\n"
-        "Commands:\n"
-        "/start - Start the bot\n"
-        "/help - Show this help\n"
-        "/feelings - Get a special love message\n"
+        "💕 Ling's Companion Bot 💕\n\n"
+        "You can chat with me naturally just like a friend, or use these commands:\n\n"
+        "/yuke - Hear a reminder of how much Yuke loves and values you\n"
+        "/cheer - Get a quick mood boost and comfort when stressed\n"
+        "/memory - Hear a story about Yuke and your favorite moments (like RUPP!)\n"
+        "/clear - Reset our recent chat conversation memory\n"
+        "/help - Show this guide"
     )
     await update.message.reply_text(help_text)
 
 
-async def feelings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /feelings command — a special love message."""
-    response = await generate_love_response(
-        "Tell Ling something really special about how you feel about her right now"
+async def yuke_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /yuke command — remind Ling of Yuke's feelings."""
+    await update.message.chat.send_action("typing")
+    prompt = (
+        "Give Lingling a heartfelt, sweet reminder of how much Yuke loves and treasures her, "
+        "mentioning his dream to make her happy, travel together, and build a future together."
     )
+    response = await generate_companion_response(update.effective_chat.id, prompt)
     await update.message.reply_text(response)
 
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle any text message from Ling."""
-    user_message = update.message.text
-    logger.info(f"Received message: {user_message}")
-
-    # Send typing indicator while generating response
+async def cheer_me_up(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /cheer command — comforting and cheering up."""
     await update.message.chat.send_action("typing")
+    prompt = (
+        "Lingling is feeling a bit tired, stressed, or lonely right now. "
+        "Give her warm, comforting, encouraging words. Remind her she's doing great, "
+        "she's loved, and Yuke believes in her 100%."
+    )
+    response = await generate_companion_response(update.effective_chat.id, prompt)
+    await update.message.reply_text(response)
 
-    response = await generate_love_response(user_message)
+
+async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /memory command — share special memories."""
+    await update.message.chat.send_action("typing")
+    prompt = (
+        "Share a sweet, nostalgic reflection on Yuke and Ling's story — like their first date "
+        "walking at RUPP and having lunch, saying I love you at the same time, or long-distance calls."
+    )
+    response = await generate_companion_response(update.effective_chat.id, prompt)
+    await update.message.reply_text(response)
+
+
+async def clear_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Clear conversation history."""
+    chat_histories[update.effective_chat.id].clear()
+    await update.message.reply_text("Memory refreshed! ✨ What would you like to chat about now, Lingling?")
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle normal conversation with multi-turn memory."""
+    user_message = update.message.text
+    chat_id = update.effective_chat.id
+    logger.info(f"Received message from {chat_id}: {user_message}")
+
+    await update.message.chat.send_action("typing")
+    response = await generate_companion_response(chat_id, user_message)
     await update.message.reply_text(response)
 
 
 # ──────────────────────────────────────────────
-# Main
+# Main Application
 # ──────────────────────────────────────────────
 def main() -> None:
     """Start the bot."""
     scheduler = AsyncIOScheduler(timezone=TIMEZONE)
 
     async def post_init(application) -> None:
+        # Set Telegram bot command menu
+        await application.bot.set_my_commands([
+            ("start", "Start chatting with your companion"),
+            ("yuke", "Hear how much Yuke loves you 💕"),
+            ("cheer", "Need comfort or a mood boost ✨"),
+            ("memory", "Recall special memories with Yuke 📖"),
+            ("clear", "Refresh chat memory 🔄"),
+            ("help", "See help guide"),
+        ])
+
         # Good morning at 7:00 AM Cambodia time
         scheduler.add_job(
             send_good_morning,
@@ -314,10 +363,13 @@ def main() -> None:
     # Register handlers
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("feelings", feelings))
+    app.add_handler(CommandHandler("yuke", yuke_reminder))
+    app.add_handler(CommandHandler("cheer", cheer_me_up))
+    app.add_handler(CommandHandler("memory", memory_command))
+    app.add_handler(CommandHandler("clear", clear_memory))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    logger.info("💕 Yuke's Love Bot is running! Waiting for Ling's messages...")
+    logger.info("💕 Ling's Companion Bot is running! Waiting for messages...")
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=True,
