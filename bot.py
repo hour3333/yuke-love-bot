@@ -117,22 +117,22 @@ CONVERSATION STYLE & TONE
 4. Smart companion: She can talk to you about anything — ask you for advice, chat about series, share random thoughts, venting, or ask fun trivia.
 """
 
-MODELS = ["gemini-3.7-flash", "gemini-3.5-flash", "gemini-3.6-flash"]
+MODELS = ["gemini-3.5-flash-lite", "gemini-3.7-flash"]
 
 
 # ──────────────────────────────────────────────
 # Gemini AI Response with Multi-turn Memory
 # ──────────────────────────────────────────────
 async def generate_companion_response(chat_id: int, user_message: str) -> str:
-    """Generate a smart companion response using conversation history & fallback models."""
+    """Generate a fast, smart companion response using conversation history."""
     history = chat_histories[chat_id]
 
     # Append new user message to history
     history.append({"role": "user", "text": user_message})
 
-    # Keep only the last MAX_HISTORY_MESSAGES
-    if len(history) > MAX_HISTORY_MESSAGES:
-        history = history[-MAX_HISTORY_MESSAGES:]
+    # Keep only the last 10 messages to keep context lean and fast
+    if len(history) > 10:
+        history = history[-10:]
         chat_histories[chat_id] = history
 
     # Build Gemini content contents list with alternating roles
@@ -148,15 +148,15 @@ async def generate_companion_response(chat_id: int, user_message: str) -> str:
 
     last_error = None
     for model_name in MODELS:
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 response = gemini_client.models.generate_content(
                     model=model_name,
                     contents=contents,
                     config=types.GenerateContentConfig(
                         system_instruction=SYSTEM_PROMPT,
-                        temperature=0.85,
-                        max_output_tokens=600,
+                        temperature=0.8,
+                        max_output_tokens=300,
                     ),
                 )
                 bot_reply = response.text or "I'm right here with you, Lingling! 💕 Tell me what's on your mind."
@@ -166,12 +166,12 @@ async def generate_companion_response(chat_id: int, user_message: str) -> str:
             except Exception as e:
                 last_error = e
                 logger.warning(
-                    f"Attempt {attempt + 1}/3 with {model_name} failed: {e}"
+                    f"Attempt {attempt + 1}/2 with {model_name} failed: {e}"
                 )
-                if attempt < 2:
-                    await asyncio.sleep(2 ** attempt)
+                if attempt < 1:
+                    await asyncio.sleep(0.5)
 
-        logger.info(f"All retries failed for {model_name}, trying next model...")
+        logger.info(f"Retries failed for {model_name}, trying next model...")
 
     logger.error(f"All models failed. Last error: {last_error}")
     # Remove failed user message from history to prevent corrupting state
