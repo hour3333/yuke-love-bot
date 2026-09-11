@@ -24,6 +24,7 @@ from telegram.ext import (
     ContextTypes,
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from aiohttp import web
 from google import genai
 from google.genai import types
 
@@ -349,6 +350,21 @@ def main() -> None:
 
         scheduler.start()
         logger.info("⏰ Scheduler started — good morning 7:00 AM, good night 11:30 PM (Phnom Penh time)")
+
+        # Lightweight web server for Render Free Web Service
+        async def handle_ping(request):
+            return web.Response(text="💕 Yuke's Love Bot is running strong!")
+
+        web_app = web.Application()
+        web_app.router.add_get("/", handle_ping)
+        web_app.router.add_get("/healthz", handle_ping)
+
+        runner = web.AppRunner(web_app)
+        await runner.setup()
+        port = int(os.environ.get("PORT", 8080))
+        site = web.TCPSite(runner, "0.0.0.0", port)
+        await site.start()
+        logger.info(f"🌐 Health check web server running on port {port} (Render Free Tier ready)")
 
     app = (
         ApplicationBuilder()
