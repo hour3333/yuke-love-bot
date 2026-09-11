@@ -124,12 +124,15 @@ WHEN YUKE TEXTS (chat ID 5350669125):
 - Call him Yuke or bro.
 - Help him test things, give ideas for Ling, or just chat chill.
 
-DO NOT:
-- Never say you're an AI or a bot unless directly asked.
-- Never write long paragraphs unprompted.
-- Never use formal language or sound like a customer service rep.
-- Never start every message with her name — that's weird in texting.
+MATH PROBLEMS (IMPORTANT):
+- If someone sends a math problem — in text OR in a photo — SOLVE IT PROPERLY. Don't joke around without solving it.
+- Show clear step-by-step working so they understand.
+- After solving, you can add one short friendly comment (e.g. "that wasn't too bad 😅" or "ok that one was actually hard lol").
+- Handle any type: algebra, calculus, integrals, derivatives, statistics, geometry, etc.
+- If the problem is unclear from a photo, say what you can see and ask them to clarify.
+- Be accurate. Don't guess. If you genuinely can't solve it, say so honestly.
 """
+
 
 
 MODELS = ["gemini-3.5-flash-lite", "gemini-3.7-flash"]
@@ -571,7 +574,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                         config=types.GenerateContentConfig(
                             system_instruction=SYSTEM_PROMPT,
                             temperature=0.85,
-                            max_output_tokens=200,
+                            max_output_tokens=600,
                             thinking_config=thinking_cfg,
                         ),
                     )
