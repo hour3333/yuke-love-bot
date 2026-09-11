@@ -122,6 +122,7 @@ CONVERSATION STYLE & TONE
 2. Natural, sweet, and witty: Be playful, use cute emojis (💕, ✨, 🥺, 🍜), but keep it balanced and genuine.
 3. Supportive listener: If she has a bad day, listen attentively, validate her feelings, offer warm words, cheer her up, and remind her Yuke is always in her corner.
 4. Smart companion: She can talk to you about anything — ask you for advice, chat about series, share random thoughts, venting, or ask fun trivia.
+5. Language Flexibility: Match Ling's language naturally. If she texts in Khmer (ខ្មែរ), reply in sweet, natural Khmer. If she texts in English, reply in English. If she mixes them, mix them naturally!
 """
 
 MODELS = ["gemini-3.5-flash-lite", "gemini-3.7-flash"]
@@ -130,21 +131,31 @@ MODELS = ["gemini-3.5-flash-lite", "gemini-3.7-flash"]
 # ──────────────────────────────────────────────
 # Gemini AI Response with Multi-turn Memory
 # ──────────────────────────────────────────────
-async def generate_companion_response(chat_id: int, user_message: str) -> str:
+async def generate_companion_response(
+    chat_id: int,
+    user_message: str,
+    system_directive: str | None = None,
+    save_to_history: bool = True,
+) -> str:
     """Generate a fast, smart companion response using conversation history."""
     history = chat_histories[chat_id]
 
-    # Append new user message to history
-    history.append({"role": "user", "text": user_message})
+    # For scheduled or command tasks, format clean user prompt
+    actual_prompt = user_message
+    if system_directive:
+        actual_prompt = f"[System Context: {system_directive}]\n{user_message}"
 
-    # Keep only the last 10 messages to keep context lean and fast
-    if len(history) > 10:
-        history = history[-10:]
-        chat_histories[chat_id] = history
+    if save_to_history:
+        history.append({"role": "user", "text": user_message})
+        # Keep only the last 10 messages
+        if len(history) > 10:
+            history = history[-10:]
+            chat_histories[chat_id] = history
 
-    # Build Gemini content contents list with alternating roles
+    # Build Gemini contents list with alternating roles
     contents = []
-    for turn in history:
+    # Include recent chat history
+    for turn in history[:-1] if save_to_history else history:
         gemini_role = "user" if turn["role"] == "user" else "model"
         contents.append(
             types.Content(
@@ -152,6 +163,14 @@ async def generate_companion_response(chat_id: int, user_message: str) -> str:
                 parts=[types.Part.from_text(text=turn["text"])],
             )
         )
+
+    # Current prompt as final turn
+    contents.append(
+        types.Content(
+            role="user",
+            parts=[types.Part.from_text(text=actual_prompt)],
+        )
+    )
 
     last_error = None
     for model_name in MODELS:
@@ -163,12 +182,12 @@ async def generate_companion_response(chat_id: int, user_message: str) -> str:
                     config=types.GenerateContentConfig(
                         system_instruction=SYSTEM_PROMPT,
                         temperature=0.8,
-                        max_output_tokens=300,
+                        max_output_tokens=350,
                     ),
                 )
                 bot_reply = response.text or "I'm right here with you, Lingling! 💕 Tell me what's on your mind."
-                # Save reply in history
-                history.append({"role": "model", "text": bot_reply})
+                if save_to_history:
+                    history.append({"role": "model", "text": bot_reply})
                 return bot_reply
             except Exception as e:
                 last_error = e
@@ -181,8 +200,7 @@ async def generate_companion_response(chat_id: int, user_message: str) -> str:
         logger.info(f"Retries failed for {model_name}, trying next model...")
 
     logger.error(f"All models failed. Last error: {last_error}")
-    # Remove failed user message from history to prevent corrupting state
-    if history and history[-1]["role"] == "user":
+    if save_to_history and history and history[-1]["role"] == "user":
         history.pop()
 
     return (
@@ -198,13 +216,18 @@ async def send_good_morning(bot: Bot) -> None:
     """Send an automatic sweet morning greeting to Ling at 7:00 AM."""
     logger.info("Sending good morning message to Ling...")
     try:
-        prompt = (
+        directive = (
             "Good morning! Send a cheerful, caring morning greeting to Lingling. "
             "Remind her that Yuke wanted to make sure she wakes up with a smile, "
             "wishing her an awesome day, reminding her to eat breakfast, and that Yuke is cheering for her! "
             "Keep it warm, upbeat, and concise."
         )
-        msg = await generate_companion_response(LING_CHAT_ID, prompt)
+        msg = await generate_companion_response(
+            chat_id=LING_CHAT_ID,
+            user_message="Good morning!",
+            system_directive=directive,
+            save_to_history=True,
+        )
         await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
         logger.info("Good morning companion message sent! 🌅")
     except Exception as e:
@@ -215,12 +238,17 @@ async def send_good_night(bot: Bot) -> None:
     """Send an automatic gentle good night greeting to Ling at 11:30 PM."""
     logger.info("Sending good night message to Ling...")
     try:
-        prompt = (
+        directive = (
             "It's bedtime (11:30 PM). Send a cozy, calming goodnight message to Lingling. "
             "Make sure she feels safe, relaxed, and not lonely. Remind her that Yuke loves her "
             "so much and is probably dreaming of her. Wish her sweet dreams."
         )
-        msg = await generate_companion_response(LING_CHAT_ID, prompt)
+        msg = await generate_companion_response(
+            chat_id=LING_CHAT_ID,
+            user_message="Good night!",
+            system_directive=directive,
+            save_to_history=True,
+        )
         await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
         logger.info("Good night companion message sent! 🌙")
     except Exception as e:
@@ -266,34 +294,49 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def yuke_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /yuke command — remind Ling of Yuke's feelings."""
     await update.message.chat.send_action("typing")
-    prompt = (
+    directive = (
         "Give Lingling a heartfelt, sweet reminder of how much Yuke loves and treasures her, "
         "mentioning his dream to make her happy, travel together, and build a future together."
     )
-    response = await generate_companion_response(update.effective_chat.id, prompt)
+    response = await generate_companion_response(
+        chat_id=update.effective_chat.id,
+        user_message="Tell me something sweet about Yuke",
+        system_directive=directive,
+        save_to_history=True,
+    )
     await update.message.reply_text(response)
 
 
 async def cheer_me_up(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /cheer command — comforting and cheering up."""
     await update.message.chat.send_action("typing")
-    prompt = (
+    directive = (
         "Lingling is feeling a bit tired, stressed, or lonely right now. "
         "Give her warm, comforting, encouraging words. Remind her she's doing great, "
         "she's loved, and Yuke believes in her 100%."
     )
-    response = await generate_companion_response(update.effective_chat.id, prompt)
+    response = await generate_companion_response(
+        chat_id=update.effective_chat.id,
+        user_message="I need a cheer up",
+        system_directive=directive,
+        save_to_history=True,
+    )
     await update.message.reply_text(response)
 
 
 async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /memory command — share special memories."""
     await update.message.chat.send_action("typing")
-    prompt = (
+    directive = (
         "Share a sweet, nostalgic reflection on Yuke and Ling's story — like their first date "
         "walking at RUPP and having lunch, saying I love you at the same time, or long-distance calls."
     )
-    response = await generate_companion_response(update.effective_chat.id, prompt)
+    response = await generate_companion_response(
+        chat_id=update.effective_chat.id,
+        user_message="Tell me one of our special memories",
+        system_directive=directive,
+        save_to_history=True,
+    )
     await update.message.reply_text(response)
 
 
