@@ -137,7 +137,7 @@ async def generate_companion_response(
     system_directive: str | None = None,
     save_to_history: bool = True,
 ) -> str:
-    """Generate a fast, smart companion response using conversation history."""
+    """Generate an ultra-fast, smart companion response using conversation history."""
     history = chat_histories[chat_id]
 
     # For scheduled or command tasks, format clean user prompt
@@ -147,9 +147,9 @@ async def generate_companion_response(
 
     if save_to_history:
         history.append({"role": "user", "text": user_message})
-        # Keep only the last 10 messages
-        if len(history) > 10:
-            history = history[-10:]
+        # Keep only the last 6 messages to keep inference instant
+        if len(history) > 6:
+            history = history[-6:]
             chat_histories[chat_id] = history
 
     # Build Gemini contents list with alternating roles
@@ -176,13 +176,21 @@ async def generate_companion_response(
     for model_name in MODELS:
         for attempt in range(2):
             try:
+                # Disable thinking budget on 3.7 to eliminate 5-15s thinking delay
+                thinking_cfg = (
+                    types.ThinkingConfig(thinking_budget=0)
+                    if "3.7" in model_name
+                    else None
+                )
+
                 response = gemini_client.models.generate_content(
                     model=model_name,
                     contents=contents,
                     config=types.GenerateContentConfig(
                         system_instruction=SYSTEM_PROMPT,
-                        temperature=0.8,
-                        max_output_tokens=350,
+                        temperature=0.75,
+                        max_output_tokens=220,
+                        thinking_config=thinking_cfg,
                     ),
                 )
                 bot_reply = response.text or "I'm right here with you, Lingling! 💕 Tell me what's on your mind."
@@ -195,7 +203,7 @@ async def generate_companion_response(
                     f"Attempt {attempt + 1}/2 with {model_name} failed: {e}"
                 )
                 if attempt < 1:
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.2)
 
         logger.info(f"Retries failed for {model_name}, trying next model...")
 
