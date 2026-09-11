@@ -352,9 +352,15 @@ async def clear_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 # Patterns to detect when Yuke wants to relay a message to Ling
-RELAY_PATTERNS = [
+RELAY_TO_LING_PATTERNS = [
     r"(?:can u |can you |pls |please )?(?:text|send|msg|message|tell)\s+(?:her|ling|lingling|ling ling)\s+[\"']?(.+)[\"']?",
     r"(?:text|send|msg|message|tell)\s+(?:her|ling|lingling|ling ling)[,:]?\s+[\"']?(.+)[\"']?",
+]
+
+# Patterns to detect when Ling wants to relay a message to Yuke
+RELAY_TO_YUKE_PATTERNS = [
+    r"(?:can u |can you |pls |please )?(?:text|send|msg|message|tell)\s+(?:him|yuke|lyhour)\s+[\"']?(.+)[\"']?",
+    r"(?:text|send|msg|message|tell)\s+(?:him|yuke|lyhour)[,:]?\s+[\"']?(.+)[\"']?",
 ]
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -363,37 +369,33 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = update.effective_chat.id
     logger.info(f"Received message from {chat_id}: {user_message}")
 
-    # ── RELAY FEATURE: Yuke asks bot to text Ling ──
-    if chat_id == YUKE_CHAT_ID:
-        msg_lower = user_message.lower().strip()
+    msg_lower = user_message.lower().strip()
 
-        # Detect relay intent
+    # ── RELAY FEATURE: Yuke → Ling ──
+    if chat_id == YUKE_CHAT_ID:
         relay_content = None
-        for pattern in RELAY_PATTERNS:
+        for pattern in RELAY_TO_LING_PATTERNS:
             match = re.search(pattern, msg_lower, re.IGNORECASE)
             if match:
                 relay_content = match.group(1).strip().strip('"').strip("'")
                 break
 
         if relay_content:
-            # Ask confirmation if content looks like it needs it (short ambiguous)
             await update.message.chat.send_action("typing")
+            context.user_data["pending_relay"] = relay_content
             confirm_msg = (
                 f"wait, you want me to actually send this to Ling rn?\n\n"
                 f"➤ \"{relay_content}\"\n\n"
                 f"reply yes to confirm 👀"
             )
-            # Store pending relay in context
-            context.user_data["pending_relay"] = relay_content
             await update.message.reply_text(confirm_msg)
             return
 
-        # Check if Yuke is confirming a pending relay
+        # Yuke confirming relay
         if msg_lower in ("yes", "yep", "yeah", "do it", "send", "send it", "yea", "ok", "okay") \
                 and context.user_data.get("pending_relay"):
             relay_content = context.user_data.pop("pending_relay")
             try:
-                # Build a casual message from Yuke to send to Ling
                 directive = (
                     f"Yuke wants you to send this message to Ling on his behalf: \"{relay_content}\". "
                     "Deliver it naturally and warmly, like a friend passing on a message from her boyfriend. "
@@ -409,15 +411,39 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await update.message.reply_text("sent! 😄 let's see what she says lmao")
                 logger.info(f"Relayed Yuke's message to Ling: {relay_content}")
             except Exception as e:
-                logger.error(f"Failed to relay message: {e}")
+                logger.error(f"Failed to relay Yuke→Ling: {e}")
                 await update.message.reply_text("oops something went wrong, try again bro 😅")
             return
 
-        # Cancel pending relay if Yuke says no
+        # Yuke cancelling relay
         if msg_lower in ("no", "nah", "nope", "cancel", "don't", "dont") \
                 and context.user_data.get("pending_relay"):
             context.user_data.pop("pending_relay", None)
             await update.message.reply_text("ok no worries, cancelled 👍")
+            return
+
+    # ── RELAY FEATURE: Ling → Yuke ──
+    if chat_id == LING_CHAT_ID:
+        relay_content = None
+        for pattern in RELAY_TO_YUKE_PATTERNS:
+            match = re.search(pattern, msg_lower, re.IGNORECASE)
+            if match:
+                relay_content = match.group(1).strip().strip('"').strip("'")
+                break
+
+        if relay_content:
+            await update.message.chat.send_action("typing")
+            try:
+                # Forward to Yuke directly (no confirmation needed from Ling)
+                await context.bot.send_message(
+                    chat_id=YUKE_CHAT_ID,
+                    text=f"💌 Ling says: \"{relay_content}\""
+                )
+                await update.message.reply_text("sent to Yuke 💕 he'll see it soon!")
+                logger.info(f"Relayed Ling's message to Yuke: {relay_content}")
+            except Exception as e:
+                logger.error(f"Failed to relay Ling→Yuke: {e}")
+                await update.message.reply_text("omg something went wrong, try again 😅")
             return
 
     # ── Normal conversation ──
