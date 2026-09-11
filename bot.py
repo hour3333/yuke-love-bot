@@ -285,7 +285,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     """Handle /help command."""
     help_text = (
         "hey here's what you can do:\n\n"
-        "/yuke — hear something sweet about Yuke 💕\n"
+        "/miss — send 'i miss u' to the other person 💕\n"
+        "/yuke — hear something sweet about Yuke\n"
         "/cheer — need a pick-me-up?\n"
         "/memory — revisit a special moment\n"
         "/clear — fresh start for our chat\n"
@@ -293,6 +294,40 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "or just text me anything 😊"
     )
     await update.message.reply_text(help_text)
+
+
+async def miss_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /miss — sends 'I miss you' to the other person."""
+    chat_id = update.effective_chat.id
+
+    if chat_id == YUKE_CHAT_ID:
+        # Yuke misses Ling — send to Ling
+        try:
+            await context.bot.send_message(
+                chat_id=LING_CHAT_ID,
+                text="💌 Yuke misses you and wants to know what you're doing rn 🥺"
+            )
+            await update.message.reply_text("sent to Ling! 💕 she'll see it soon")
+            logger.info("Yuke sent miss message to Ling")
+        except Exception as e:
+            logger.error(f"Failed to send miss to Ling: {e}")
+            await update.message.reply_text("oops something went wrong 😅")
+
+    elif chat_id == LING_CHAT_ID:
+        # Ling misses Yuke — send to Yuke
+        try:
+            await context.bot.send_message(
+                chat_id=YUKE_CHAT_ID,
+                text="💌 Ling misses you and wants to know what you're doing rn 🥺"
+            )
+            await update.message.reply_text("sent to Yuke 💕 he'll see it!")
+            logger.info("Ling sent miss message to Yuke")
+        except Exception as e:
+            logger.error(f"Failed to send miss to Yuke: {e}")
+            await update.message.reply_text("omg something went wrong, try again 😅")
+
+    else:
+        await update.message.reply_text("this feature is only for Yuke and Ling 💕")
 
 
 async def yuke_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -462,12 +497,13 @@ def main() -> None:
     async def post_init(application) -> None:
         # Set Telegram bot command menu
         await application.bot.set_my_commands([
-            ("start", "Start chatting with your companion"),
-            ("yuke", "Hear how much Yuke loves you 💕"),
-            ("cheer", "Need comfort or a mood boost ✨"),
-            ("memory", "Recall special memories with Yuke 📖"),
-            ("clear", "Refresh chat memory 🔄"),
-            ("help", "See help guide"),
+            ("start",  "Start chatting"),
+            ("miss",   "Send 'I miss you' to the other person 💕"),
+            ("yuke",   "Hear something sweet about Yuke"),
+            ("cheer",  "Need a pick-me-up ✨"),
+            ("memory", "Revisit a special moment 📖"),
+            ("clear",  "Fresh start 🔄"),
+            ("help",   "Show help"),
         ])
 
         # Good morning at 7:00 AM Cambodia time
@@ -522,12 +558,13 @@ def main() -> None:
     )
 
     # Register handlers
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("yuke", yuke_reminder))
-    app.add_handler(CommandHandler("cheer", cheer_me_up))
+    app.add_handler(CommandHandler("start",  start))
+    app.add_handler(CommandHandler("help",   help_command))
+    app.add_handler(CommandHandler("miss",   miss_command))
+    app.add_handler(CommandHandler("yuke",   yuke_reminder))
+    app.add_handler(CommandHandler("cheer",  cheer_me_up))
     app.add_handler(CommandHandler("memory", memory_command))
-    app.add_handler(CommandHandler("clear", clear_memory))
+    app.add_handler(CommandHandler("clear",  clear_memory))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info("💕 Ling's Companion Bot is running! Waiting for messages...")
