@@ -137,7 +137,7 @@ MATH PROBLEMS (IMPORTANT):
 
 
 
-MODELS = ["gemini-3.5-flash-lite", "gemini-3.7-flash"]
+MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
 # ──────────────────────────────────────────────
 # PDF Generation
@@ -295,10 +295,10 @@ async def generate_companion_response(
     for model_name in MODELS:
         for attempt in range(2):
             try:
-                # Disable thinking budget on 3.7 to eliminate 5-15s thinking delay
+                # Disable thinking budget on 3.7 / 3.8 to eliminate thinking delay
                 thinking_cfg = (
                     types.ThinkingConfig(thinking_budget=0)
-                    if "3.7" in model_name
+                    if any(v in model_name for v in ("3.7", "3.8"))
                     else None
                 )
 
@@ -740,7 +740,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 try:
                     thinking_cfg = (
                         types.ThinkingConfig(thinking_budget=0)
-                        if "3.7" in model_name else None
+                        if any(v in model_name for v in ("3.7", "3.8")) else None
                     )
                     response = gemini_client.models.generate_content(
                         model=model_name,
