@@ -507,6 +507,100 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await update.message.reply_text(response)
 
 
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle photo messages — Gemini reads and reacts to the image like a friend."""
+    chat_id = update.effective_chat.id
+    caption = update.message.caption or ""
+    logger.info(f"Received photo from {chat_id}, caption: '{caption}'")
+
+    await update.message.chat.send_action("typing")
+
+    try:
+        # Download the highest-resolution photo
+        photo = update.message.photo[-1]
+        tg_file = await context.bot.get_file(photo.file_id)
+        image_bytes = await tg_file.download_as_bytearray()
+
+        # Identify speaker
+        if chat_id == LING_CHAT_ID:
+            speaker_info = "You are chatting with Ling (Lingling), Yuke's girlfriend."
+        elif chat_id == YUKE_CHAT_ID:
+            speaker_info = "You are chatting with Yuke (Choun Lyhour), who built this bot."
+        else:
+            speaker_info = "You are chatting with a user."
+
+        # Build prompt
+        if caption:
+            prompt_text = (
+                f"[{speaker_info}]\n"
+                f"They sent a photo with this caption: \"{caption}\"\n"
+                "React to both the photo and caption naturally like a close friend would over text. "
+                "Keep it short and casual."
+            )
+        else:
+            prompt_text = (
+                f"[{speaker_info}]\n"
+                "They sent you a photo with no caption. "
+                "React to it naturally like a close friend would — short, casual, curious or funny. "
+                "If there's text in the photo, you can read and comment on it."
+            )
+
+        # Send to Gemini with image
+        contents = [
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_bytes(data=bytes(image_bytes), mime_type="image/jpeg"),
+                    types.Part.from_text(text=prompt_text),
+                ],
+            )
+        ]
+
+        last_error = None
+        response_text = None
+        for model_name in MODELS:
+            for attempt in range(2):
+                try:
+                    thinking_cfg = (
+                        types.ThinkingConfig(thinking_budget=0)
+                        if "3.7" in model_name else None
+                    )
+                    response = gemini_client.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=types.GenerateContentConfig(
+                            system_instruction=SYSTEM_PROMPT,
+                            temperature=0.85,
+                            max_output_tokens=200,
+                            thinking_config=thinking_cfg,
+                        ),
+                    )
+                    response_text = response.text or "omg what is this 😭"
+                    break
+                except Exception as e:
+                    last_error = e
+                    logger.warning(f"Photo attempt {attempt+1} with {model_name} failed: {e}")
+                    if attempt < 1:
+                        await asyncio.sleep(0.2)
+            if response_text:
+                break
+
+        if not response_text:
+            logger.error(f"All models failed for photo: {last_error}")
+            response_text = "omg i can't see the photo properly 😅 try sending it again?"
+
+        # Save photo event in history
+        history_note = f"[sent a photo{': ' + caption if caption else ''}]"
+        chat_histories[chat_id].append({"role": "user", "text": history_note})
+        chat_histories[chat_id].append({"role": "model", "text": response_text})
+
+        await update.message.reply_text(response_text)
+
+    except Exception as e:
+        logger.error(f"Error handling photo: {e}")
+        await update.message.reply_text("omg something went wrong with the photo 😅")
+
+
 # ──────────────────────────────────────────────
 # Main Application
 # ──────────────────────────────────────────────
@@ -586,6 +680,7 @@ def main() -> None:
     app.add_handler(CommandHandler("memory", memory_command))
     app.add_handler(CommandHandler("clear",  clear_memory))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
 
     logger.info("💕 Ling's Companion Bot is running! Waiting for messages...")
     app.run_polling(
