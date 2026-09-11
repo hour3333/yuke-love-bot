@@ -11,6 +11,7 @@ with memory!
 """
 
 import os
+import re
 import asyncio
 import logging
 from collections import defaultdict
@@ -349,12 +350,77 @@ async def clear_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text("done! fresh start ✨ what's on your mind?")
 
 
+
+# Patterns to detect when Yuke wants to relay a message to Ling
+RELAY_PATTERNS = [
+    r"(?:can u |can you |pls |please )?(?:text|send|msg|message|tell)\s+(?:her|ling|lingling|ling ling)\s+[\"']?(.+)[\"']?",
+    r"(?:text|send|msg|message|tell)\s+(?:her|ling|lingling|ling ling)[,:]?\s+[\"']?(.+)[\"']?",
+]
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle normal conversation with multi-turn memory."""
     user_message = update.message.text
     chat_id = update.effective_chat.id
     logger.info(f"Received message from {chat_id}: {user_message}")
 
+    # ── RELAY FEATURE: Yuke asks bot to text Ling ──
+    if chat_id == YUKE_CHAT_ID:
+        msg_lower = user_message.lower().strip()
+
+        # Detect relay intent
+        relay_content = None
+        for pattern in RELAY_PATTERNS:
+            match = re.search(pattern, msg_lower, re.IGNORECASE)
+            if match:
+                relay_content = match.group(1).strip().strip('"').strip("'")
+                break
+
+        if relay_content:
+            # Ask confirmation if content looks like it needs it (short ambiguous)
+            await update.message.chat.send_action("typing")
+            confirm_msg = (
+                f"wait, you want me to actually send this to Ling rn?\n\n"
+                f"➤ \"{relay_content}\"\n\n"
+                f"reply yes to confirm 👀"
+            )
+            # Store pending relay in context
+            context.user_data["pending_relay"] = relay_content
+            await update.message.reply_text(confirm_msg)
+            return
+
+        # Check if Yuke is confirming a pending relay
+        if msg_lower in ("yes", "yep", "yeah", "do it", "send", "send it", "yea", "ok", "okay") \
+                and context.user_data.get("pending_relay"):
+            relay_content = context.user_data.pop("pending_relay")
+            try:
+                # Build a casual message from Yuke to send to Ling
+                directive = (
+                    f"Yuke wants you to send this message to Ling on his behalf: \"{relay_content}\". "
+                    "Deliver it naturally and warmly, like a friend passing on a message from her boyfriend. "
+                    "Keep it short and sweet."
+                )
+                ling_msg = await generate_companion_response(
+                    chat_id=LING_CHAT_ID,
+                    user_message=relay_content,
+                    system_directive=directive,
+                    save_to_history=True,
+                )
+                await context.bot.send_message(chat_id=LING_CHAT_ID, text=ling_msg)
+                await update.message.reply_text("sent! 😄 let's see what she says lmao")
+                logger.info(f"Relayed Yuke's message to Ling: {relay_content}")
+            except Exception as e:
+                logger.error(f"Failed to relay message: {e}")
+                await update.message.reply_text("oops something went wrong, try again bro 😅")
+            return
+
+        # Cancel pending relay if Yuke says no
+        if msg_lower in ("no", "nah", "nope", "cancel", "don't", "dont") \
+                and context.user_data.get("pending_relay"):
+            context.user_data.pop("pending_relay", None)
+            await update.message.reply_text("ok no worries, cancelled 👍")
+            return
+
+    # ── Normal conversation ──
     await update.message.chat.send_action("typing")
     response = await generate_companion_response(chat_id, user_message)
     await update.message.reply_text(response)
