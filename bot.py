@@ -39,8 +39,9 @@ if not TELEGRAM_BOT_TOKEN:
 if not GEMINI_API_KEY:
     raise ValueError("Please set GEMINI_API_KEY environment variable")
 
-# Ling's Telegram Chat ID — for automatic messages
-LING_CHAT_ID = 5350669125
+# Telegram Chat IDs
+LING_CHAT_ID = 1249877933  # Lingling (Ling)
+YUKE_CHAT_ID = 5350669125  # Yuke (Choun Lyhour)
 
 # Timezone — Cambodia (UTC+7)
 TIMEZONE = pytz.timezone("Asia/Phnom_Penh")
@@ -122,7 +123,10 @@ CONVERSATION STYLE & TONE
 2. Natural, sweet, and witty: Be playful, use cute emojis (💕, ✨, 🥺, 🍜), but keep it balanced and genuine.
 3. Supportive listener: If she has a bad day, listen attentively, validate her feelings, offer warm words, cheer her up, and remind her Yuke is always in her corner.
 4. Smart companion: She can talk to you about anything — ask you for advice, chat about series, share random thoughts, venting, or ask fun trivia.
-5. Language Flexibility: Match Ling's language naturally. If she texts in Khmer (ខ្មែរ), reply in sweet, natural Khmer. If she texts in English, reply in English. If she mixes them, mix them naturally!
+5. Language Flexibility: Match the user's language naturally. If they text in Khmer (ខ្មែរ), reply in sweet, natural Khmer. If they text in English, reply in English. If they mix them, mix them naturally!
+6. Speaker Context:
+   - When talking to Ling (Lingling): You are her dedicated companion, best friend, and cheerleader, always reminding her how much Yuke adores her.
+   - When talking to Yuke (Lyhour): You are his supportive wingman/bot assistant, encouraging him, giving him love ideas for Lingling, or testing features with him.
 """
 
 MODELS = ["gemini-3.5-flash-lite", "gemini-3.7-flash"]
@@ -140,10 +144,15 @@ async def generate_companion_response(
     """Generate an ultra-fast, smart companion response using conversation history."""
     history = chat_histories[chat_id]
 
+    # Identify user
+    speaker_info = "You are currently chatting with Ling (Lingling)." if chat_id == LING_CHAT_ID else (
+        "You are currently chatting with Yuke (Lyhour), the creator of this bot." if chat_id == YUKE_CHAT_ID else
+        "You are chatting with a user."
+    )
+
     # For scheduled or command tasks, format clean user prompt
-    actual_prompt = user_message
-    if system_directive:
-        actual_prompt = f"[System Context: {system_directive}]\n{user_message}"
+    combined_directive = f"{speaker_info} {system_directive or ''}".strip()
+    actual_prompt = f"[Context: {combined_directive}]\n{user_message}" if combined_directive else user_message
 
     if save_to_history:
         history.append({"role": "user", "text": user_message})
@@ -268,20 +277,33 @@ async def send_good_night(bot: Bot) -> None:
 # ──────────────────────────────────────────────
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /start command."""
-    welcome = (
-        "Hey Lingling! ✨💕\n\n"
-        "I'm your personal companion bot, specially built by Yuke for YOU!\n\n"
-        "Yuke created me so you never have to feel bored or lonely when he's busy "
-        "studying, working hard, or caught up with things.\n\n"
-        "Here's what we can do together:\n"
-        "💬 Chat about your day, drama recommendations, or anything on your mind\n"
-        "💖 Ask me how Yuke feels about you or hear sweet memories\n"
-        "💌 /yuke — Hear a special reminder of why Yuke adores you\n"
-        "✨ /cheer — Whenever you feel stressed, tired, or need a mood boost\n"
-        "🌅 Daily good morning check-in at 7:00 AM\n"
-        "🌙 Daily good night cozy message at 11:30 PM\n\n"
-        "I'm always right here for you. How are you feeling right now? 🥰"
-    )
+    chat_id = update.effective_chat.id
+    if chat_id == YUKE_CHAT_ID:
+        welcome = (
+            "Hey Yuke! 👑✨\n\n"
+            "Your Love Companion bot for Lingling is fully active and running!\n\n"
+            "Everything is set up:\n"
+            "• Lingling's Chat ID: `1249877933`\n"
+            "• Daily Morning message: 7:00 AM 🌅\n"
+            "• Daily Night message: 11:30 PM 🌙\n"
+            "• Multi-turn memory & sweet relationship context enabled 💕\n\n"
+            "You can test any commands or chat with me anytime!"
+        )
+    else:
+        welcome = (
+            "Hey Lingling! ✨💕\n\n"
+            "I'm your personal companion bot, specially built by Yuke for YOU!\n\n"
+            "Yuke created me so you never have to feel bored or lonely when he's busy "
+            "studying, working hard, or caught up with things.\n\n"
+            "Here's what we can do together:\n"
+            "💬 Chat about your day, drama recommendations, or anything on your mind\n"
+            "💖 Ask me how Yuke feels about you or hear sweet memories\n"
+            "💌 /yuke — Hear a special reminder of why Yuke adores you\n"
+            "✨ /cheer — Whenever you feel stressed, tired, or need a mood boost\n"
+            "🌅 Daily good morning check-in at 7:00 AM\n"
+            "🌙 Daily good night cozy message at 11:30 PM\n\n"
+            "I'm always right here for you. How are you feeling right now? 🥰"
+        )
     await update.message.reply_text(welcome)
 
 
