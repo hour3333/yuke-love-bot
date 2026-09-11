@@ -14,6 +14,8 @@ import os
 import re
 import asyncio
 import logging
+import tempfile
+import urllib.request
 from collections import defaultdict
 import pytz
 from telegram import Update, Bot
@@ -136,6 +138,108 @@ MATH PROBLEMS (IMPORTANT):
 
 
 MODELS = ["gemini-3.5-flash-lite", "gemini-3.7-flash"]
+
+# ──────────────────────────────────────────────
+# PDF Generation
+# ──────────────────────────────────────────────
+FONT_DIR  = "/tmp/bot_fonts"
+FONT_FILE = os.path.join(FONT_DIR, "DejaVuSans.ttf")
+FONT_URL  = "https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans.ttf"
+
+PDF_PATTERNS = [
+    r"(?:make|create|generate|save|export)\s+(?:a\s+)?pdf",
+    r"pdf\s+(?:this|it|that)",
+    r"(?:turn|convert)\s+(?:this|it)\s+(?:into|to)\s+(?:a\s+)?pdf",
+    r"(?:save|export)\s+(?:as|to)\s+(?:a\s+)?pdf",
+    r"(?:make|send)\s+(?:me\s+)?(?:a\s+)?pdf\s+(?:of|about|for)\s+(.+)",
+]
+
+def clean_pdf_text(text: str) -> str:
+    """Filter characters to ensure compatibility with DejaVuSans font in fpdf2."""
+    if not text:
+        return ""
+    # Filter out supplementary characters/emojis (ord > 0xFFFF)
+    return "".join(ch for ch in text if ord(ch) <= 0xFFFF)
+
+def ensure_font() -> bool:
+    """Download DejaVuSans font if not already cached."""
+    os.makedirs(FONT_DIR, exist_ok=True)
+    if not os.path.exists(FONT_FILE):
+        try:
+            logger.info("Downloading DejaVuSans font...")
+            urllib.request.urlretrieve(FONT_URL, FONT_FILE)
+            logger.info("Font downloaded ✅")
+            return True
+        except Exception as e:
+            logger.warning(f"Could not download DejaVuSans: {e}")
+            return False
+    return True
+
+async def create_and_send_pdf(
+    bot,
+    chat_id: int,
+    title: str,
+    content: str,
+    filename: str = "document.pdf",
+) -> None:
+    """Generate a PDF from title + content and send it to the chat."""
+    from fpdf import FPDF
+
+    clean_title = clean_pdf_text(title)
+    clean_body = clean_pdf_text(content)
+
+    pdf = FPDF()
+    pdf.set_margins(20, 20, 20)
+    pdf.set_auto_page_break(auto=True, margin=20)
+    pdf.add_page()
+
+    font_ok = False
+    try:
+        if ensure_font() and os.path.exists(FONT_FILE):
+            pdf.add_font("DejaVu", fname=FONT_FILE)
+            pdf.set_font("DejaVu", size=16)
+            font_ok = True
+    except Exception as e:
+        logger.warning(f"Failed to use DejaVu font: {e}")
+
+    if not font_ok:
+        pdf.set_font("Helvetica", size=16)
+        clean_title = clean_title.encode("latin-1", "replace").decode("latin-1")
+        clean_body = clean_body.encode("latin-1", "replace").decode("latin-1")
+
+    # Title
+    pdf.multi_cell(0, 10, clean_title, align="C")
+    pdf.ln(4)
+
+    # Divider line
+    pdf.set_draw_color(200, 200, 200)
+    pdf.line(20, pdf.get_y(), 190, pdf.get_y())
+    pdf.ln(6)
+
+    # Body content
+    if font_ok:
+        pdf.set_font("DejaVu", size=11)
+    else:
+        pdf.set_font("Helvetica", size=11)
+
+    pdf.multi_cell(0, 7, clean_body)
+
+    # Save & send
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+        pdf.output(tmp.name)
+        tmp_path = tmp.name
+
+    try:
+        with open(tmp_path, "rb") as f:
+            await bot.send_document(
+                chat_id=chat_id,
+                document=f,
+                filename=filename,
+                caption="here's your pdf 📄",
+            )
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
 
 
 # ──────────────────────────────────────────────
@@ -309,6 +413,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     help_text = (
         "hey here's what you can do:\n\n"
         "/miss — send 'i miss u' to the other person 💕\n"
+        "/pdf — export notes or math solution as a PDF 📄\n"
         "/yuke — hear something sweet about Yuke\n"
         "/cheer — need a pick-me-up?\n"
         "/memory — revisit a special moment\n"
@@ -408,6 +513,36 @@ async def clear_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text("done! fresh start ✨ what's on your mind?")
 
 
+async def pdf_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/pdf — save the last bot response as a PDF file."""
+    chat_id = update.effective_chat.id
+    history = chat_histories[chat_id]
+
+    # Find last bot response in history
+    last_response = None
+    for turn in reversed(history):
+        if turn["role"] == "model":
+            last_response = turn["text"]
+            break
+
+    if not last_response:
+        await update.message.reply_text("nothing to save yet! chat with me first then use /pdf 😊")
+        return
+
+    await update.message.chat.send_action("upload_document")
+    try:
+        await create_and_send_pdf(
+            bot=context.bot,
+            chat_id=chat_id,
+            title="Notes",
+            content=last_response,
+            filename="notes.pdf",
+        )
+    except Exception as e:
+        logger.error(f"PDF command failed: {e}")
+        await update.message.reply_text("oops couldn't make the pdf 😅 try again?")
+
+
 
 # Patterns to detect when Yuke wants to relay a message to Ling
 RELAY_TO_LING_PATTERNS = [
@@ -502,6 +637,45 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             except Exception as e:
                 logger.error(f"Failed to relay Ling→Yuke: {e}")
                 await update.message.reply_text("omg something went wrong, try again 😅")
+            return
+
+    # ── PDF REQUEST IN CHAT ──
+    is_pdf_request = any(re.search(pat, msg_lower) for pat in PDF_PATTERNS)
+    if is_pdf_request:
+        await update.message.chat.send_action("upload_document")
+        history = chat_histories[chat_id]
+
+        match_topic = re.search(r"(?:make|send|create|give)\s+(?:me\s+)?(?:a\s+)?pdf\s+(?:of|about|for)\s+(.+)", msg_lower)
+        if match_topic and match_topic.group(1).strip() not in ("this", "it", "that", "the last message"):
+            topic = match_topic.group(1).strip()
+            prompt = f"Write comprehensive, well-structured, clear study notes/solution about: {topic}"
+            content = await generate_companion_response(chat_id, prompt, save_to_history=True)
+            title = topic.title()
+        else:
+            # Export last bot response
+            last_response = None
+            for turn in reversed(history):
+                if turn["role"] == "model":
+                    last_response = turn["text"]
+                    break
+            if not last_response:
+                await update.message.reply_text("nothing to make a pdf from yet! ask me something or solve a problem first 😊")
+                return
+            content = last_response
+            title = "Notes & Summary"
+
+        try:
+            await create_and_send_pdf(
+                bot=context.bot,
+                chat_id=chat_id,
+                title=title,
+                content=content,
+                filename="document.pdf",
+            )
+            return
+        except Exception as e:
+            logger.error(f"Error creating PDF: {e}")
+            await update.message.reply_text("oops couldn't generate the pdf 😅 try again?")
             return
 
     # ── Normal conversation ──
@@ -616,6 +790,7 @@ def main() -> None:
         await application.bot.set_my_commands([
             ("start",  "Start chatting"),
             ("miss",   "Send 'I miss you' to the other person 💕"),
+            ("pdf",    "Export notes or solution as PDF 📄"),
             ("yuke",   "Hear something sweet about Yuke"),
             ("cheer",  "Need a pick-me-up ✨"),
             ("memory", "Revisit a special moment 📖"),
@@ -678,6 +853,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start",  start))
     app.add_handler(CommandHandler("help",   help_command))
     app.add_handler(CommandHandler("miss",   miss_command))
+    app.add_handler(CommandHandler("pdf",    pdf_command))
     app.add_handler(CommandHandler("yuke",   yuke_reminder))
     app.add_handler(CommandHandler("cheer",  cheer_me_up))
     app.add_handler(CommandHandler("memory", memory_command))
