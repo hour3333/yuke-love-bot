@@ -40,8 +40,8 @@ if not GEMINI_API_KEY:
     raise ValueError("Please set GEMINI_API_KEY environment variable")
 
 # Telegram Chat IDs
-LING_CHAT_ID = 1249877933  # Lingling (Ling)
-YUKE_CHAT_ID = 5350669125  # Yuke (Choun Lyhour)
+YUKE_CHAT_ID = 1249877933  # Yuke (Choun Lyhour) - your account
+LING_CHAT_ID = 5350669125  # Lingling (Ling) - girlfriend's account
 
 # Timezone — Cambodia (UTC+7)
 TIMEZONE = pytz.timezone("Asia/Phnom_Penh")
