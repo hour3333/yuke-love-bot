@@ -12,6 +12,7 @@ with memory!
 
 import os
 import re
+import time
 import asyncio
 import logging
 import tempfile
@@ -243,6 +244,80 @@ async def create_and_send_pdf(
 
 
 # ──────────────────────────────────────────────
+# Ling Distress Reporter (Notifies Yuke)
+# ──────────────────────────────────────────────
+last_distress_alert_time = 0
+DISTRESS_ALERT_COOLDOWN = 600  # 10 minutes between alerts
+
+HOW_IS_LING_PATTERNS = [
+    r"(?:how|how's|how is)\s+(?:ling|lingling|she|my gf)",
+    r"(?:is|how)\s+(?:ling|lingling|she)\s+(?:doing|feeling|okay|ok|fine)",
+    r"(?:what|did)\s+(?:did\s+)?(?:ling|lingling)\s+(?:say|text|do)",
+    r"(?:report|update)\s+(?:on\s+)?(?:ling|lingling|her)",
+]
+
+async def detect_and_report_ling_distress(bot: Bot, ling_message: str) -> None:
+    """Analyze Ling's message and privately report to Yuke if she's upset, stressed, or struggling."""
+    global last_distress_alert_time
+
+    cleaned = ling_message.strip().lower()
+    # Skip trivial words or short replies
+    if len(cleaned) < 6 or cleaned in ("ok", "okay", "yes", "no", "hi", "hey", "hello", "lol", "haha", "good", "fine"):
+        return
+
+    now = time.time()
+    if now - last_distress_alert_time < DISTRESS_ALERT_COOLDOWN:
+        return
+
+    eval_prompt = (
+        "You are an empathetic emotional analyzer monitoring messages from a university student named Ling.\n"
+        "Her boyfriend Yuke built a companion bot for her. Your job is to detect if she is currently experiencing distress, "
+        "such as crying, being sad, feeling lonely, stressed about exams/school/finances, sick, exhausted, having a breakdown, "
+        "overthinking, feeling unloved, or having any emotional problem.\n\n"
+        f'Ling\'s message: "{ling_message}"\n\n'
+        "Evaluate carefully. If it is just neutral, casual chatter, answering a question, or normal drama discussion, say NO.\n"
+        "Return EXACTLY in this format:\n"
+        "DISTRESSED: YES or NO\n"
+        "SUMMARY: <A concise 1-2 sentence explanation in English of why she is feeling down/what the issue is, or None>"
+    )
+
+    try:
+        cfg = types.GenerateContentConfig(
+            temperature=0.2,
+            max_output_tokens=100,
+        )
+        resp = gemini_client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=eval_prompt,
+            config=cfg,
+        )
+        output = (resp.text or "").strip()
+
+        if "DISTRESSED: YES" in output.upper():
+            summary = "She seems to be feeling down or stressed right now."
+            for line in output.splitlines():
+                if line.upper().startswith("SUMMARY:"):
+                    summary = line[len("SUMMARY:"):].strip()
+                    break
+
+            last_distress_alert_time = now
+            alert_msg = (
+                f"🚨 <b>Heads up Yuke! Ling might need you rn:</b>\n\n"
+                f"💬 <b>What she texted:</b> \"{ling_message}\"\n\n"
+                f"🔍 <b>What's up:</b> {summary}\n\n"
+                f"💡 She seems stressed or upset. Might be a great time to call or comfort her 💕"
+            )
+            await bot.send_message(
+                chat_id=YUKE_CHAT_ID,
+                text=alert_msg,
+                parse_mode="HTML"
+            )
+            logger.info(f"Reported Ling's distress to Yuke: {summary}")
+    except Exception as e:
+        logger.error(f"Error in detect_and_report_ling_distress: {e}")
+
+
+# ──────────────────────────────────────────────
 # Gemini AI Response with Multi-turn Memory
 # ──────────────────────────────────────────────
 async def generate_companion_response(
@@ -414,6 +489,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "hey here's what you can do:\n\n"
         "/miss — send 'i miss u' to the other person 💕\n"
         "/pdf — export notes or math solution as a PDF 📄\n"
+        "/report — get an update on how Ling is doing (for Yuke) 📊\n"
         "/yuke — hear something sweet about Yuke\n"
         "/cheer — need a pick-me-up?\n"
         "/memory — revisit a special moment\n"
@@ -543,6 +619,33 @@ async def pdf_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text("oops couldn't make the pdf 😅 try again?")
 
 
+async def ling_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/report or /ling — Yuke gets an update on how Ling is feeling."""
+    chat_id = update.effective_chat.id
+    if chat_id != YUKE_CHAT_ID:
+        await update.message.reply_text("This report is only for Yuke 💕")
+        return
+
+    await update.message.chat.send_action("typing")
+    ling_history = chat_histories.get(LING_CHAT_ID, [])
+    if not ling_history:
+        await update.message.reply_text("Ling hasn't chatted with me yet recently bro! Everything seems quiet.")
+        return
+
+    history_text = "\n".join([f"{t['role']}: {t['text']}" for t in ling_history[-8:]])
+    prompt = (
+        f"You are Yuke's loyal wingman bot. Yuke requested a mood report on his girlfriend Ling.\n"
+        f"Here are Ling's recent messages with the bot:\n{history_text}\n\n"
+        "Give Yuke a clear, caring 2-3 sentence update like a close bro:\n"
+        "1. How her mood seems (happy, chill, stressed, tired, overthinking?)\n"
+        "2. What she's been talking about\n"
+        "3. Any tip or advice for Yuke on how to support her right now."
+    )
+    report = await generate_companion_response(chat_id, prompt, save_to_history=False)
+    await update.message.reply_text(f"📊 <b>Ling Status Report:</b>\n\n{report}", parse_mode="HTML")
+
+
+
 
 # Patterns to detect when Yuke wants to relay a message to Ling
 RELAY_TO_LING_PATTERNS = [
@@ -615,6 +718,27 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await update.message.reply_text("ok no worries, cancelled 👍")
             return
 
+        # Check if Yuke is asking how Ling is doing
+        is_asking_ling = any(re.search(pat, msg_lower) for pat in HOW_IS_LING_PATTERNS)
+        if is_asking_ling:
+            await update.message.chat.send_action("typing")
+            ling_history = chat_histories.get(LING_CHAT_ID, [])
+            if not ling_history:
+                await update.message.reply_text("Ling hasn't chatted with me yet recently bro! Everything seems quiet on her end.")
+                return
+            history_text = "\n".join([f"{t['role']}: {t['text']}" for t in ling_history[-8:]])
+            prompt = (
+                f"You are Yuke's loyal wingman bot. Yuke is asking how his girlfriend Ling is doing.\n"
+                f"Here are Ling's recent messages with the bot:\n{history_text}\n\n"
+                "Give Yuke a clear, caring 2-3 sentence update like a close bro:\n"
+                "1. How her mood seems (happy, chill, stressed, tired, overthinking?)\n"
+                "2. What she's been talking about\n"
+                "3. Any tip or advice for Yuke on how to support her right now."
+            )
+            report = await generate_companion_response(chat_id, prompt, save_to_history=False)
+            await update.message.reply_text(f"📊 {report}")
+            return
+
     # ── RELAY FEATURE: Ling → Yuke ──
     if chat_id == LING_CHAT_ID:
         relay_content = None
@@ -682,6 +806,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await update.message.chat.send_action("typing")
     response = await generate_companion_response(chat_id, user_message)
     await update.message.reply_text(response)
+
+    # ── Ling Distress Reporter ──
+    if chat_id == LING_CHAT_ID:
+        asyncio.create_task(detect_and_report_ling_distress(context.bot, user_message))
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -773,6 +901,10 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
         await update.message.reply_text(response_text)
 
+        # Distress check if Ling sent photo with caption
+        if chat_id == LING_CHAT_ID and caption:
+            asyncio.create_task(detect_and_report_ling_distress(context.bot, f"[Photo caption: {caption}]"))
+
     except Exception as e:
         logger.error(f"Error handling photo: {e}")
         await update.message.reply_text("omg something went wrong with the photo 😅")
@@ -790,6 +922,7 @@ def main() -> None:
         await application.bot.set_my_commands([
             ("start",  "Start chatting"),
             ("miss",   "Send 'I miss you' to the other person 💕"),
+            ("report", "Get a mood report on Ling (for Yuke) 📊"),
             ("pdf",    "Export notes or solution as PDF 📄"),
             ("yuke",   "Hear something sweet about Yuke"),
             ("cheer",  "Need a pick-me-up ✨"),
@@ -853,6 +986,8 @@ def main() -> None:
     app.add_handler(CommandHandler("start",  start))
     app.add_handler(CommandHandler("help",   help_command))
     app.add_handler(CommandHandler("miss",   miss_command))
+    app.add_handler(CommandHandler("report", ling_report_command))
+    app.add_handler(CommandHandler("ling",   ling_report_command))
     app.add_handler(CommandHandler("pdf",    pdf_command))
     app.add_handler(CommandHandler("yuke",   yuke_reminder))
     app.add_handler(CommandHandler("cheer",  cheer_me_up))
