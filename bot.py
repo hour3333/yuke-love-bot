@@ -962,6 +962,77 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text("omg something went wrong with the photo 😅")
 
 
+@authorized_only
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle incoming voice messages — Gemini listens and responds naturally."""
+    chat_id = update.effective_chat.id
+    voice = update.message.voice or update.message.audio
+    if not voice:
+        return
+
+    logger.info(f"Received voice message from {chat_id}, duration: {getattr(voice, 'duration', 0)}s")
+    await update.message.chat.send_action("typing")
+
+    try:
+        tg_file = await context.bot.get_file(voice.file_id)
+        audio_bytes = await tg_file.download_as_bytearray()
+        raw_mime = getattr(voice, "mime_type", "audio/ogg") or "audio/ogg"
+        mime_type = raw_mime.split(";")[0].strip() if ";" in raw_mime else raw_mime
+
+        # Identify speaker
+        if chat_id == LING_CHAT_ID:
+            speaker_info = "You are chatting with Ling (Lingling), Yuke's girlfriend."
+        elif chat_id == YUKE_CHAT_ID:
+            speaker_info = "You are chatting with Yuke (Choun Lyhour), who built this bot."
+        else:
+            speaker_info = "You are chatting with a user."
+
+        prompt_text = (
+            f"[{speaker_info}]\n"
+            "They sent you an audio voice message. "
+            "Listen carefully to what they said (understand Khmer, English, or mixed language), "
+            "their tone, and emotions. Reply back naturally like a close friend texting them. "
+            "Keep your reply natural, warm, and conversational."
+        )
+
+        contents = [
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_bytes(
+                        data=bytes(audio_bytes),
+                        mime_type=mime_type,
+                    ),
+                    types.Part.from_text(text=prompt_text),
+                ],
+            )
+        ]
+
+        try:
+            response_text = await generate_gemini_response(
+                contents,
+                max_output_tokens=600,
+            )
+            response_text = response_text or "i heard your voice message! 💕"
+        except Exception as e:
+            logger.error(f"All Gemini models failed for voice: {e}")
+            response_text = "omg i had trouble loading your voice message 😅 could you try sending it again?"
+
+        # Save voice event in history
+        chat_histories[chat_id].append({"role": "user", "text": "[sent a voice message]"})
+        chat_histories[chat_id].append({"role": "model", "text": response_text})
+
+        await update.message.reply_text(response_text)
+
+        # Distress check if Ling sent voice message
+        if chat_id == LING_CHAT_ID:
+            asyncio.create_task(detect_and_report_ling_distress(context.bot, f"[Voice message from Ling: {response_text}]"))
+
+    except Exception as e:
+        logger.error(f"Error handling voice message: {e}")
+        await update.message.reply_text("oops, couldn't process that voice note 😅")
+
+
 # ──────────────────────────────────────────────
 # Main Application
 # ──────────────────────────────────────────────
@@ -1049,6 +1120,7 @@ def main() -> None:
     app.add_handler(CommandHandler("clear",  clear_memory))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
 
     logger.info("💕 Ling's Companion Bot is running! Waiting for messages...")
     app.run_polling(
