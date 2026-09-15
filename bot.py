@@ -17,7 +17,11 @@ import asyncio
 import logging
 import tempfile
 import urllib.request
+import base64
 from collections import defaultdict
+from functools import wraps
+from html import escape
+
 import pytz
 from telegram import Update, Bot
 from telegram.ext import (
@@ -29,23 +33,39 @@ from telegram.ext import (
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from aiohttp import web
-from google import genai
-from google.genai import types
+from openai import AsyncOpenAI
 
 # ──────────────────────────────────────────────
 # Configuration
 # ──────────────────────────────────────────────
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-5.6-luna")
 
 if not TELEGRAM_BOT_TOKEN:
     raise ValueError("Please set TELEGRAM_BOT_TOKEN environment variable")
-if not GEMINI_API_KEY:
-    raise ValueError("Please set GEMINI_API_KEY environment variable")
+if not OPENAI_API_KEY:
+    raise ValueError("Please set OPENAI_API_KEY environment variable")
 
 # Telegram Chat IDs
 LING_CHAT_ID = 1249877933  # Lingling (Ling)
 YUKE_CHAT_ID = 5350669125  # Yuke (Choun Lyhour)
+AUTHORIZED_CHAT_IDS = frozenset({LING_CHAT_ID, YUKE_CHAT_ID})
+
+
+def authorized_only(handler):
+    """Prevent unknown Telegram users from using this private companion bot."""
+    @wraps(handler)
+    async def wrapped(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat = update.effective_chat
+        if chat is None or chat.id not in AUTHORIZED_CHAT_IDS:
+            message = update.effective_message
+            if message is not None:
+                await message.reply_text("sorry, this bot is private 💕")
+            return
+        await handler(update, context)
+
+    return wrapped
 
 # Timezone — Cambodia (UTC+7)
 TIMEZONE = pytz.timezone("Asia/Phnom_Penh")
@@ -60,9 +80,9 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ──────────────────────────────────────────────
-# Gemini client & Conversation Memory
+# OpenAI client & Conversation Memory
 # ──────────────────────────────────────────────
-gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
 
 # Store rolling chat history per user chat (up to 12 turns = 24 messages)
 # format: [{"role": "user"|"model", "text": "..."}]
@@ -138,7 +158,22 @@ MATH PROBLEMS (IMPORTANT):
 
 
 
-MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+async def generate_openai_response(
+    input_items,
+    *,
+    instructions: str = SYSTEM_PROMPT,
+    max_output_tokens: int = 220,
+    temperature: float = 0.75,
+):
+    """Generate a response through OpenAI's async Responses API."""
+    return await openai_client.responses.create(
+        model=OPENAI_MODEL,
+        instructions=instructions,
+        input=input_items,
+        max_output_tokens=max_output_tokens,
+        temperature=temperature,
+        store=False,
+    )
 
 # ──────────────────────────────────────────────
 # PDF Generation
@@ -282,16 +317,13 @@ async def detect_and_report_ling_distress(bot: Bot, ling_message: str) -> None:
     )
 
     try:
-        cfg = types.GenerateContentConfig(
-            temperature=0.2,
+        resp = await generate_openai_response(
+            eval_prompt,
+            instructions="You are a careful emotional-safety classifier. Follow the requested output format exactly.",
             max_output_tokens=100,
+            temperature=0.2,
         )
-        resp = gemini_client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=eval_prompt,
-            config=cfg,
-        )
-        output = (resp.text or "").strip()
+        output = (resp.output_text or "").strip()
 
         if "DISTRESSED: YES" in output.upper():
             summary = "She seems to be feeling down or stressed right now."
@@ -303,8 +335,8 @@ async def detect_and_report_ling_distress(bot: Bot, ling_message: str) -> None:
             last_distress_alert_time = now
             alert_msg = (
                 f"🚨 <b>Heads up Yuke! Ling might need you rn:</b>\n\n"
-                f"💬 <b>What she texted:</b> \"{ling_message}\"\n\n"
-                f"🔍 <b>What's up:</b> {summary}\n\n"
+                f"💬 <b>What she texted:</b> \"{escape(ling_message)}\"\n\n"
+                f"🔍 <b>What's up:</b> {escape(summary)}\n\n"
                 f"💡 She seems stressed or upset. Might be a great time to call or comfort her 💕"
             )
             await bot.send_message(
@@ -318,7 +350,7 @@ async def detect_and_report_ling_distress(bot: Bot, ling_message: str) -> None:
 
 
 # ──────────────────────────────────────────────
-# Gemini AI Response with Multi-turn Memory
+# OpenAI Response with Multi-turn Memory
 # ──────────────────────────────────────────────
 async def generate_companion_response(
     chat_id: int,
@@ -341,65 +373,38 @@ async def generate_companion_response(
 
     if save_to_history:
         history.append({"role": "user", "text": user_message})
-        # Keep only the last 6 messages to keep inference instant
-        if len(history) > 6:
-            history = history[-6:]
+        # Keep only the configured rolling window to bound latency and memory.
+        if len(history) > MAX_HISTORY_MESSAGES:
+            history = history[-MAX_HISTORY_MESSAGES:]
             chat_histories[chat_id] = history
 
-    # Build Gemini contents list with alternating roles
+    # Build Responses API input items with alternating user/assistant roles.
     contents = []
     # Include recent chat history
     for turn in history[:-1] if save_to_history else history:
-        gemini_role = "user" if turn["role"] == "user" else "model"
-        contents.append(
-            types.Content(
-                role=gemini_role,
-                parts=[types.Part.from_text(text=turn["text"])],
-            )
-        )
+        openai_role = "user" if turn["role"] == "user" else "assistant"
+        contents.append({"role": openai_role, "content": turn["text"]})
 
     # Current prompt as final turn
-    contents.append(
-        types.Content(
-            role="user",
-            parts=[types.Part.from_text(text=actual_prompt)],
-        )
-    )
+    contents.append({"role": "user", "content": actual_prompt})
 
     last_error = None
-    for model_name in MODELS:
-        for attempt in range(2):
-            try:
-                # Disable thinking budget on 3.7 / 3.8 to eliminate thinking delay
-                thinking_cfg = (
-                    types.ThinkingConfig(thinking_budget=0)
-                    if any(v in model_name for v in ("3.7", "3.8"))
-                    else None
-                )
-
-                response = gemini_client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT,
-                        temperature=0.75,
-                        max_output_tokens=220,
-                        thinking_config=thinking_cfg,
-                    ),
-                )
-                bot_reply = response.text or "I'm right here with you, Lingling! 💕 Tell me what's on your mind."
-                if save_to_history:
-                    history.append({"role": "model", "text": bot_reply})
-                return bot_reply
-            except Exception as e:
-                last_error = e
-                logger.warning(
-                    f"Attempt {attempt + 1}/2 with {model_name} failed: {e}"
-                )
-                if attempt < 1:
-                    await asyncio.sleep(0.2)
-
-        logger.info(f"Retries failed for {model_name}, trying next model...")
+    for attempt in range(2):
+        try:
+            response = await generate_openai_response(
+                contents,
+                max_output_tokens=220,
+                temperature=0.75,
+            )
+            bot_reply = response.output_text or "I'm right here with you, Lingling! 💕 Tell me what's on your mind."
+            if save_to_history:
+                history.append({"role": "model", "text": bot_reply})
+            return bot_reply
+        except Exception as e:
+            last_error = e
+            logger.warning(f"OpenAI attempt {attempt + 1}/2 failed: {e}")
+            if attempt < 1:
+                await asyncio.sleep(0.2)
 
     logger.error(f"All models failed. Last error: {last_error}")
     if save_to_history and history and history[-1]["role"] == "user":
@@ -460,6 +465,7 @@ async def send_good_night(bot: Bot) -> None:
 # ──────────────────────────────────────────────
 # Bot Handlers
 # ──────────────────────────────────────────────
+@authorized_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /start command."""
     chat_id = update.effective_chat.id
@@ -483,11 +489,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(welcome)
 
 
+@authorized_only
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /help command."""
     help_text = (
         "hey here's what you can do:\n\n"
         "/miss — send 'i miss u' to the other person 💕\n"
+        "/callyuke — tell Yuke you want a call 📞\n"
         "/pdf — export notes or math solution as a PDF 📄\n"
         "/report — get an update on how Ling is doing (for Yuke) 📊\n"
         "/yuke — hear something sweet about Yuke\n"
@@ -500,6 +508,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(help_text)
 
 
+@authorized_only
 async def miss_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /miss — sends 'I miss you' to the other person."""
     chat_id = update.effective_chat.id
@@ -534,6 +543,26 @@ async def miss_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text("this feature is only for Yuke and Ling 💕")
 
 
+@authorized_only
+async def call_yuke_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /callyuke — notify Yuke that Ling wants to call."""
+    if update.effective_chat.id != LING_CHAT_ID:
+        await update.message.reply_text("this one is for Ling 💕")
+        return
+
+    try:
+        await context.bot.send_message(
+            chat_id=YUKE_CHAT_ID,
+            text="📞 Ling wants to call you rn 💕",
+        )
+        await update.message.reply_text("sent to Yuke 💕 hopefully he calls you soon")
+        logger.info("Ling requested a call from Yuke")
+    except Exception as e:
+        logger.error(f"Failed to send call request to Yuke: {e}")
+        await update.message.reply_text("oops, couldn't send it to Yuke 😅 try again?")
+
+
+@authorized_only
 async def yuke_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /yuke command — remind Ling of Yuke's feelings."""
     await update.message.chat.send_action("typing")
@@ -550,6 +579,7 @@ async def yuke_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.message.reply_text(response)
 
 
+@authorized_only
 async def cheer_me_up(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /cheer command — comforting and cheering up."""
     await update.message.chat.send_action("typing")
@@ -567,6 +597,7 @@ async def cheer_me_up(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await update.message.reply_text(response)
 
 
+@authorized_only
 async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /memory command — share special memories."""
     await update.message.chat.send_action("typing")
@@ -583,12 +614,14 @@ async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await update.message.reply_text(response)
 
 
+@authorized_only
 async def clear_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Clear conversation history."""
     chat_histories[update.effective_chat.id].clear()
     await update.message.reply_text("done! fresh start ✨ what's on your mind?")
 
 
+@authorized_only
 async def pdf_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/pdf — save the last bot response as a PDF file."""
     chat_id = update.effective_chat.id
@@ -619,6 +652,7 @@ async def pdf_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text("oops couldn't make the pdf 😅 try again?")
 
 
+@authorized_only
 async def ling_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/report or /ling — Yuke gets an update on how Ling is feeling."""
     chat_id = update.effective_chat.id
@@ -642,7 +676,10 @@ async def ling_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         "3. Any tip or advice for Yuke on how to support her right now."
     )
     report = await generate_companion_response(chat_id, prompt, save_to_history=False)
-    await update.message.reply_text(f"📊 <b>Ling Status Report:</b>\n\n{report}", parse_mode="HTML")
+    await update.message.reply_text(
+        f"📊 <b>Ling Status Report:</b>\n\n{escape(report)}",
+        parse_mode="HTML",
+    )
 
 
 
@@ -659,6 +696,7 @@ RELAY_TO_YUKE_PATTERNS = [
     r"(?:text|send|msg|message|tell)\s+(?:him|yuke|lyhour)[,:]?\s+[\"']?(.+)[\"']?",
 ]
 
+@authorized_only
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle normal conversation with multi-turn memory."""
     user_message = update.message.text
@@ -812,8 +850,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         asyncio.create_task(detect_and_report_ling_distress(context.bot, user_message))
 
 
+@authorized_only
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle photo messages — Gemini reads and reacts to the image like a friend."""
+    """Handle photo messages — OpenAI reads and reacts to the image like a friend."""
     chat_id = update.effective_chat.id
     caption = update.message.caption or ""
     logger.info(f"Received photo from {chat_id}, caption: '{caption}'")
@@ -850,45 +889,37 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 "If there's text in the photo, you can read and comment on it."
             )
 
-        # Send to Gemini with image
+        # Send the image to OpenAI as a data URL.
+        image_data_url = (
+            "data:image/jpeg;base64,"
+            + base64.b64encode(bytes(image_bytes)).decode("ascii")
+        )
         contents = [
-            types.Content(
-                role="user",
-                parts=[
-                    types.Part.from_bytes(data=bytes(image_bytes), mime_type="image/jpeg"),
-                    types.Part.from_text(text=prompt_text),
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": image_data_url},
+                    {"type": "input_text", "text": prompt_text},
                 ],
-            )
+            }
         ]
 
         last_error = None
         response_text = None
-        for model_name in MODELS:
-            for attempt in range(2):
-                try:
-                    thinking_cfg = (
-                        types.ThinkingConfig(thinking_budget=0)
-                        if any(v in model_name for v in ("3.7", "3.8")) else None
-                    )
-                    response = gemini_client.models.generate_content(
-                        model=model_name,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=SYSTEM_PROMPT,
-                            temperature=0.85,
-                            max_output_tokens=600,
-                            thinking_config=thinking_cfg,
-                        ),
-                    )
-                    response_text = response.text or "omg what is this 😭"
-                    break
-                except Exception as e:
-                    last_error = e
-                    logger.warning(f"Photo attempt {attempt+1} with {model_name} failed: {e}")
-                    if attempt < 1:
-                        await asyncio.sleep(0.2)
-            if response_text:
+        for attempt in range(2):
+            try:
+                response = await generate_openai_response(
+                    contents,
+                    max_output_tokens=600,
+                    temperature=0.85,
+                )
+                response_text = response.output_text or "omg what is this 😭"
                 break
+            except Exception as e:
+                last_error = e
+                logger.warning(f"Photo attempt {attempt + 1}/2 failed: {e}")
+                if attempt < 1:
+                    await asyncio.sleep(0.2)
 
         if not response_text:
             logger.error(f"All models failed for photo: {last_error}")
@@ -922,6 +953,7 @@ def main() -> None:
         await application.bot.set_my_commands([
             ("start",  "Start chatting"),
             ("miss",   "Send 'I miss you' to the other person 💕"),
+            ("callyuke", "Tell Yuke you want a call 📞"),
             ("report", "Get a mood report on Ling (for Yuke) 📊"),
             ("pdf",    "Export notes or solution as PDF 📄"),
             ("yuke",   "Hear something sweet about Yuke"),
@@ -986,6 +1018,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start",  start))
     app.add_handler(CommandHandler("help",   help_command))
     app.add_handler(CommandHandler("miss",   miss_command))
+    app.add_handler(CommandHandler("callyuke", call_yuke_command))
     app.add_handler(CommandHandler("report", ling_report_command))
     app.add_handler(CommandHandler("ling",   ling_report_command))
     app.add_handler(CommandHandler("pdf",    pdf_command))
