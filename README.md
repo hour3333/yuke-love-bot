@@ -1,6 +1,6 @@
 # 💕 Yuke's Love Bot for Ling 💕
 
-A Telegram bot that expresses Yuke's heartfelt feelings to Ling whenever she sends a message. Powered by the OpenAI API for natural, romantic responses.
+A Telegram bot that expresses Yuke's heartfelt feelings to Ling whenever she sends a message. Powered by Gemini AI for natural, romantic responses.
 
 ## Setup
 
@@ -11,9 +11,9 @@ A Telegram bot that expresses Yuke's heartfelt feelings to Ling whenever she sen
 3. Follow the prompts to name your bot (e.g., "Yuke Loves Ling Bot")
 4. Copy the **bot token** you receive
 
-### 2. Get an OpenAI API Key
+### 2. Get a Gemini API Key
 
-1. Go to [OpenAI API keys](https://platform.openai.com/api-keys)
+1. Go to [Google AI Studio](https://aistudio.google.com/apikey)
 2. Create an API key
 3. Copy it
 
@@ -30,13 +30,13 @@ pip install -r requirements.txt
 
 ```bash
 export TELEGRAM_BOT_TOKEN="your-telegram-bot-token-here"
-export OPENAI_API_KEY="your-openai-api-key-here"
-# Optional: choose another OpenAI model
-export OPENAI_MODEL="gpt-5.6-luna"
+export GEMINI_API_KEY="your-gemini-api-key-here"
+# Optional: choose another Gemini model
+export GEMINI_MODEL="gemini-3.5-flash-lite"
 ```
 
 Never commit or place real keys in `start.sh`. If a key has been exposed, revoke
-it in Telegram BotFather or the OpenAI Platform and create a replacement.
+it in Telegram BotFather or Google AI Studio and create a replacement.
 
 ### 5. Run the Bot
 

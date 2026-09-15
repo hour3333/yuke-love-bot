@@ -17,7 +17,6 @@ import asyncio
 import logging
 import tempfile
 import urllib.request
-import base64
 from collections import defaultdict
 from functools import wraps
 from html import escape
@@ -33,19 +32,21 @@ from telegram.ext import (
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from aiohttp import web
-from openai import AsyncOpenAI
+from google import genai
+from google.genai import types
 
 # ──────────────────────────────────────────────
 # Configuration
 # ──────────────────────────────────────────────
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
-OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-5.6-luna")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_MODELS = tuple(dict.fromkeys((GEMINI_MODEL, "gemini-3.8-flash")))
 
 if not TELEGRAM_BOT_TOKEN:
     raise ValueError("Please set TELEGRAM_BOT_TOKEN environment variable")
-if not OPENAI_API_KEY:
-    raise ValueError("Please set OPENAI_API_KEY environment variable")
+if not GEMINI_API_KEY:
+    raise ValueError("Please set GEMINI_API_KEY environment variable")
 
 # Telegram Chat IDs
 LING_CHAT_ID = 1249877933  # Lingling (Ling)
@@ -80,9 +81,9 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ──────────────────────────────────────────────
-# OpenAI client & Conversation Memory
+# Gemini client & Conversation Memory
 # ──────────────────────────────────────────────
-openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
+gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
 # Store rolling chat history per user chat (up to 12 turns = 24 messages)
 # format: [{"role": "user"|"model", "text": "..."}]
@@ -158,22 +159,56 @@ MATH PROBLEMS (IMPORTANT):
 
 
 
-async def generate_openai_response(
-    input_items,
+def build_gemini_config(
+    model_name: str,
     *,
-    instructions: str = SYSTEM_PROMPT,
+    system_instruction: str = SYSTEM_PROMPT,
     max_output_tokens: int = 220,
-    temperature: float = 0.75,
-):
-    """Generate a response through OpenAI's async Responses API."""
-    return await openai_client.responses.create(
-        model=OPENAI_MODEL,
-        instructions=instructions,
-        input=input_items,
-        max_output_tokens=max_output_tokens,
-        temperature=temperature,
-        store=False,
+) -> types.GenerateContentConfig:
+    """Build a low-latency config compatible with Gemini 3 models."""
+    thinking_level = (
+        "low"
+        if model_name in {"gemini-3.7-flash", "gemini-3.8-flash"}
+        else "minimal"
     )
+    return types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        max_output_tokens=max_output_tokens,
+        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+    )
+
+
+async def generate_gemini_response(
+    contents,
+    *,
+    system_instruction: str = SYSTEM_PROMPT,
+    max_output_tokens: int = 220,
+) -> str:
+    """Generate through Gemini without blocking Telegram's event loop."""
+    last_error = None
+    for model_name in GEMINI_MODELS:
+        for attempt in range(2):
+            try:
+                response = await asyncio.to_thread(
+                    gemini_client.models.generate_content,
+                    model=model_name,
+                    contents=contents,
+                    config=build_gemini_config(
+                        model_name,
+                        system_instruction=system_instruction,
+                        max_output_tokens=max_output_tokens,
+                    ),
+                )
+                return (response.text or "").strip()
+            except Exception as e:
+                last_error = e
+                logger.warning(
+                    f"Gemini attempt {attempt + 1}/2 with {model_name} failed: {e}"
+                )
+                if attempt < 1:
+                    await asyncio.sleep(0.2)
+
+    raise RuntimeError(f"All Gemini models failed: {last_error}")
 
 # ──────────────────────────────────────────────
 # PDF Generation
@@ -317,13 +352,11 @@ async def detect_and_report_ling_distress(bot: Bot, ling_message: str) -> None:
     )
 
     try:
-        resp = await generate_openai_response(
+        output = await generate_gemini_response(
             eval_prompt,
-            instructions="You are a careful emotional-safety classifier. Follow the requested output format exactly.",
+            system_instruction="You are a careful emotional-safety classifier. Follow the requested output format exactly.",
             max_output_tokens=100,
-            temperature=0.2,
         )
-        output = (resp.output_text or "").strip()
 
         if "DISTRESSED: YES" in output.upper():
             summary = "She seems to be feeling down or stressed right now."
@@ -350,7 +383,7 @@ async def detect_and_report_ling_distress(bot: Bot, ling_message: str) -> None:
 
 
 # ──────────────────────────────────────────────
-# OpenAI Response with Multi-turn Memory
+# Gemini Response with Multi-turn Memory
 # ──────────────────────────────────────────────
 async def generate_companion_response(
     chat_id: int,
@@ -378,35 +411,35 @@ async def generate_companion_response(
             history = history[-MAX_HISTORY_MESSAGES:]
             chat_histories[chat_id] = history
 
-    # Build Responses API input items with alternating user/assistant roles.
+    # Build Gemini contents with alternating user/model roles.
     contents = []
     # Include recent chat history
     for turn in history[:-1] if save_to_history else history:
-        openai_role = "user" if turn["role"] == "user" else "assistant"
-        contents.append({"role": openai_role, "content": turn["text"]})
+        gemini_role = "user" if turn["role"] == "user" else "model"
+        contents.append(
+            types.Content(
+                role=gemini_role,
+                parts=[types.Part.from_text(text=turn["text"])],
+            )
+        )
 
     # Current prompt as final turn
-    contents.append({"role": "user", "content": actual_prompt})
+    contents.append(
+        types.Content(
+            role="user",
+            parts=[types.Part.from_text(text=actual_prompt)],
+        )
+    )
 
-    last_error = None
-    for attempt in range(2):
-        try:
-            response = await generate_openai_response(
-                contents,
-                max_output_tokens=220,
-                temperature=0.75,
-            )
-            bot_reply = response.output_text or "I'm right here with you, Lingling! 💕 Tell me what's on your mind."
-            if save_to_history:
-                history.append({"role": "model", "text": bot_reply})
-            return bot_reply
-        except Exception as e:
-            last_error = e
-            logger.warning(f"OpenAI attempt {attempt + 1}/2 failed: {e}")
-            if attempt < 1:
-                await asyncio.sleep(0.2)
+    try:
+        bot_reply = await generate_gemini_response(contents)
+        bot_reply = bot_reply or "I'm right here with you, Lingling! 💕 Tell me what's on your mind."
+        if save_to_history:
+            history.append({"role": "model", "text": bot_reply})
+        return bot_reply
+    except Exception as e:
+        logger.error(f"All Gemini models failed: {e}")
 
-    logger.error(f"All models failed. Last error: {last_error}")
     if save_to_history and history and history[-1]["role"] == "user":
         history.pop()
 
@@ -852,7 +885,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 @authorized_only
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle photo messages — OpenAI reads and reacts to the image like a friend."""
+    """Handle photo messages — Gemini reads and reacts to the image like a friend."""
     chat_id = update.effective_chat.id
     caption = update.message.caption or ""
     logger.info(f"Received photo from {chat_id}, caption: '{caption}'")
@@ -889,40 +922,28 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 "If there's text in the photo, you can read and comment on it."
             )
 
-        # Send the image to OpenAI as a data URL.
-        image_data_url = (
-            "data:image/jpeg;base64,"
-            + base64.b64encode(bytes(image_bytes)).decode("ascii")
-        )
+        # Send the image to Gemini as inline image data.
         contents = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "input_image", "image_url": image_data_url},
-                    {"type": "input_text", "text": prompt_text},
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_bytes(
+                        data=bytes(image_bytes),
+                        mime_type="image/jpeg",
+                    ),
+                    types.Part.from_text(text=prompt_text),
                 ],
-            }
+            )
         ]
 
-        last_error = None
-        response_text = None
-        for attempt in range(2):
-            try:
-                response = await generate_openai_response(
-                    contents,
-                    max_output_tokens=600,
-                    temperature=0.85,
-                )
-                response_text = response.output_text or "omg what is this 😭"
-                break
-            except Exception as e:
-                last_error = e
-                logger.warning(f"Photo attempt {attempt + 1}/2 failed: {e}")
-                if attempt < 1:
-                    await asyncio.sleep(0.2)
-
-        if not response_text:
-            logger.error(f"All models failed for photo: {last_error}")
+        try:
+            response_text = await generate_gemini_response(
+                contents,
+                max_output_tokens=600,
+            )
+            response_text = response_text or "omg what is this 😭"
+        except Exception as e:
+            logger.error(f"All Gemini models failed for photo: {e}")
             response_text = "omg i can't see the photo properly 😅 try sending it again?"
 
         # Save photo event in history

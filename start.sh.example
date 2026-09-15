@@ -5,7 +5,7 @@ set -euo pipefail
 
 BOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN before starting the bot}"
-: "${OPENAI_API_KEY:?Set OPENAI_API_KEY before starting the bot}"
+: "${GEMINI_API_KEY:?Set GEMINI_API_KEY before starting the bot}"
 
 cd "$BOT_DIR"
 PYTHON="python3"
