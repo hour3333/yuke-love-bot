@@ -692,9 +692,6 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "hey here's what you can do:\n\n"
         "/miss — send 'i miss u' to the other person 💕\n"
         "/callyuke — tell Yuke you want a call 📞\n"
-        "/remember — teach me a fact or plan to remember 🧠\n"
-        "/memories — see everything I remember about you 📖\n"
-        "/forget — clear saved memories for this chat 🔄\n"
         "/pdf — export notes or math solution as a PDF 📄\n"
         "/report — get an update on how Ling is doing (for Yuke) 📊\n"
         "/yuke — hear something sweet about Yuke\n"
@@ -818,53 +815,6 @@ async def clear_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     """Clear conversation history."""
     chat_histories[update.effective_chat.id].clear()
     await update.message.reply_text("done! fresh start ✨ what's on your mind?")
-
-
-@authorized_only
-async def remember_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/remember <fact> — explicitly teach the bot something to remember long-term."""
-    chat_id = update.effective_chat.id
-    fact_text = " ".join(context.args).strip() if context.args else ""
-    if not fact_text:
-        await update.message.reply_text(
-            "Tell me what you'd like me to remember! 😊\n\n"
-            "Example:\n"
-            "`/remember I have an exam next Wednesday`\n"
-            "`/remember My favorite drink is brown sugar matcha`",
-            parse_mode="Markdown",
-        )
-        return
-
-    db_save_fact(chat_id, fact_text)
-    await update.message.reply_text(f"Got it! I saved that to my memory 🧠✨\n\n• \"{fact_text}\"")
-
-
-@authorized_only
-async def memories_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/memories — view everything the bot has remembered about you."""
-    chat_id = update.effective_chat.id
-    facts = db_get_facts(chat_id, limit=20)
-    if not facts:
-        await update.message.reply_text(
-            "I haven't saved any personal facts yet! Just talk with me or use `/remember [something]` to teach me 😊",
-            parse_mode="Markdown",
-        )
-        return
-
-    facts_formatted = "\n".join(f"• {f}" for f in facts)
-    await update.message.reply_text(
-        f"🧠 <b>Things I remember about you:</b>\n\n{escape(facts_formatted)}\n\n"
-        "<i>(I use these to understand you better during our chats 💕)</i>",
-        parse_mode="HTML",
-    )
-
-
-@authorized_only
-async def forget_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/forget — clear learned facts for this chat."""
-    chat_id = update.effective_chat.id
-    db_clear_facts(chat_id)
-    await update.message.reply_text("I've cleared all saved facts for this chat! Clean slate 🔄")
 
 
 @authorized_only
@@ -1262,8 +1212,6 @@ def main() -> None:
             ("start",    "Start chatting"),
             ("miss",     "Send 'I miss you' to the other person 💕"),
             ("callyuke", "Tell Yuke you want a call 📞"),
-            ("remember", "Teach bot a fact to remember 🧠"),
-            ("memories", "See what bot remembers about you 📖"),
             ("report",   "Get a mood report on Ling (for Yuke) 📊"),
             ("pdf",      "Export notes or solution as PDF 📄"),
             ("yuke",     "Hear something sweet about Yuke"),
@@ -1329,9 +1277,6 @@ def main() -> None:
     app.add_handler(CommandHandler("help",     help_command))
     app.add_handler(CommandHandler("miss",     miss_command))
     app.add_handler(CommandHandler("callyuke", call_yuke_command))
-    app.add_handler(CommandHandler("remember", remember_command))
-    app.add_handler(CommandHandler("memories", memories_command))
-    app.add_handler(CommandHandler("forget",   forget_command))
     app.add_handler(CommandHandler("report",   ling_report_command))
     app.add_handler(CommandHandler("ling",     ling_report_command))
     app.add_handler(CommandHandler("pdf",      pdf_command))
