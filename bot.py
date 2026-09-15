@@ -13,6 +13,7 @@ with memory!
 import os
 import re
 import time
+import sqlite3
 import asyncio
 import logging
 import tempfile
@@ -85,10 +86,127 @@ logger = logging.getLogger(__name__)
 # ──────────────────────────────────────────────
 gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Store rolling chat history per user chat (up to 12 turns = 24 messages)
-# format: [{"role": "user"|"model", "text": "..."}]
+# Store rolling chat history per user chat (up to 16 messages)
 chat_histories = defaultdict(list)
 MAX_HISTORY_MESSAGES = 16
+
+# ──────────────────────────────────────────────
+# Persistent Memory (SQLite Database)
+# ──────────────────────────────────────────────
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_memory.db")
+
+def init_db() -> None:
+    """Initialize persistent SQLite database tables for chat history and learned facts."""
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS facts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    fact TEXT NOT NULL UNIQUE,
+                    category TEXT DEFAULT 'general',
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.commit()
+    except Exception as e:
+        logger.error(f"Failed to init DB: {e}")
+
+def db_save_message(chat_id: int, role: str, text: str) -> None:
+    """Save a conversation message to persistent DB."""
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT INTO messages (chat_id, role, text, created_at) VALUES (?, ?, ?, ?)",
+                (chat_id, role, text, time.time()),
+            )
+            conn.commit()
+    except Exception as e:
+        logger.error(f"Failed to save message to DB: {e}")
+
+def db_load_recent_history(chat_id: int, limit: int = 16) -> list[dict]:
+    """Load the most recent conversation messages from DB."""
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT role, text FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+                (chat_id, limit),
+            )
+            rows = cursor.fetchall()
+            return [{"role": r[0], "text": r[1]} for r in reversed(rows)]
+    except Exception as e:
+        logger.error(f"Failed to load history from DB: {e}")
+        return []
+
+def db_save_fact(chat_id: int, fact: str, category: str = "general") -> bool:
+    """Save a learned fact about the user. Returns True if newly added, False if duplicate."""
+    fact_clean = fact.strip()
+    if not fact_clean:
+        return False
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT OR IGNORE INTO facts (chat_id, fact, category, created_at) VALUES (?, ?, ?, ?)",
+                (chat_id, fact_clean, category, time.time()),
+            )
+            inserted = cursor.rowcount > 0
+            conn.commit()
+            return inserted
+    except Exception as e:
+        logger.error(f"Failed to save fact to DB: {e}")
+        return False
+
+def db_get_facts(chat_id: int, limit: int = 15) -> list[str]:
+    """Get saved/learned facts for a user."""
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT fact FROM facts WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+                (chat_id, limit),
+            )
+            return [r[0] for r in cursor.fetchall()]
+    except Exception as e:
+        logger.error(f"Failed to get facts from DB: {e}")
+        return []
+
+def db_clear_facts(chat_id: int) -> None:
+    """Clear learned facts for a user."""
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM facts WHERE chat_id = ?", (chat_id,))
+            conn.commit()
+    except Exception as e:
+        logger.error(f"Failed to clear facts from DB: {e}")
+
+# Initialize DB on startup
+init_db()
+
+def get_chat_history(chat_id: int) -> list[dict]:
+    """Retrieve rolling chat history, preloading from DB if RAM history is empty."""
+    if not chat_histories[chat_id]:
+        loaded = db_load_recent_history(chat_id, limit=MAX_HISTORY_MESSAGES)
+        if loaded:
+            chat_histories[chat_id].extend(loaded)
+    return chat_histories[chat_id]
 
 SYSTEM_PROMPT = """You are a close friend of Lingling (Ling) named "Miu". You were introduced by her boyfriend Yuke (Choun Lyhour) to keep her company.
 
@@ -382,6 +500,42 @@ async def detect_and_report_ling_distress(bot: Bot, ling_message: str) -> None:
         logger.error(f"Error in detect_and_report_ling_distress: {e}")
 
 
+async def extract_and_save_facts(chat_id: int, user_message: str) -> None:
+    """Background task to extract and remember new personal facts/preferences from conversations."""
+    cleaned = user_message.strip().lower()
+    if len(cleaned) < 8 or cleaned in ("ok", "yes", "no", "lol", "haha", "good morning", "good night", "send it", "do it"):
+        return
+
+    speaker = "Ling" if chat_id == LING_CHAT_ID else "Yuke"
+    eval_prompt = (
+        f"You are a personal memory extractor for {speaker}.\n"
+        f"Analyze this message sent by {speaker}: \"{user_message}\"\n\n"
+        "Extract any NEW personal facts, preferences (food, music, hobbies, habits), daily schedule/exam/quiz plans, "
+        "dislikes, life updates, or personal details that a close friend should remember long-term.\n"
+        "If there are NO new personal facts or preferences to remember (e.g. just asking a question, math problem, general chatter, greeting), reply with 'NONE'.\n"
+        "If there are facts, output each on a new line starting with 'FACT: ' in simple English (concise, 1 sentence max).\n"
+        "Examples:\n"
+        f"FACT: {speaker} has an exam this Thursday\n"
+        f"FACT: {speaker} loves brown sugar boba"
+    )
+
+    try:
+        output = await generate_gemini_response(
+            eval_prompt,
+            system_instruction="Extract only concrete personal facts or preferences. Follow requested output format.",
+            max_output_tokens=120,
+        )
+        for line in output.splitlines():
+            line_s = line.strip()
+            if line_s.upper().startswith("FACT:"):
+                fact = line_s[5:].strip()
+                if fact and len(fact) > 3 and "NONE" not in fact.upper():
+                    if db_save_fact(chat_id, fact):
+                        logger.info(f"🧠 Learned new fact for {speaker}: {fact}")
+    except Exception as e:
+        logger.warning(f"Fact extraction skipped: {e}")
+
+
 # ──────────────────────────────────────────────
 # Gemini Response with Multi-turn Memory
 # ──────────────────────────────────────────────
@@ -391,8 +545,8 @@ async def generate_companion_response(
     system_directive: str | None = None,
     save_to_history: bool = True,
 ) -> str:
-    """Generate an ultra-fast, smart companion response using conversation history."""
-    history = chat_histories[chat_id]
+    """Generate an ultra-fast, smart companion response using conversation history and learned memories."""
+    history = get_chat_history(chat_id)
 
     # Identify user
     speaker_info = "You are currently chatting with Ling (Lingling)." if chat_id == LING_CHAT_ID else (
@@ -400,13 +554,21 @@ async def generate_companion_response(
         "You are chatting with a user."
     )
 
+    # Load learned facts about this user and inject into prompt
+    learned_facts = db_get_facts(chat_id, limit=10)
+    memory_directive = ""
+    if learned_facts:
+        facts_lines = "\n".join(f"• {f}" for f in learned_facts)
+        memory_directive = f"\n[Important: Things you remember about this person from past conversations:\n{facts_lines}\nUse these memories naturally when relevant!]"
+
     # For scheduled or command tasks, format clean user prompt
-    combined_directive = f"{speaker_info} {system_directive or ''}".strip()
+    combined_directive = f"{speaker_info} {system_directive or ''} {memory_directive}".strip()
     actual_prompt = f"[Context: {combined_directive}]\n{user_message}" if combined_directive else user_message
 
     if save_to_history:
         history.append({"role": "user", "text": user_message})
-        # Keep only the configured rolling window to bound latency and memory.
+        db_save_message(chat_id, "user", user_message)
+        # Keep only the configured rolling window in RAM
         if len(history) > MAX_HISTORY_MESSAGES:
             history = history[-MAX_HISTORY_MESSAGES:]
             chat_histories[chat_id] = history
@@ -436,6 +598,7 @@ async def generate_companion_response(
         bot_reply = bot_reply or "I'm right here with you, Lingling! 💕 Tell me what's on your mind."
         if save_to_history:
             history.append({"role": "model", "text": bot_reply})
+            db_save_message(chat_id, "model", bot_reply)
         return bot_reply
     except Exception as e:
         logger.error(f"All Gemini models failed: {e}")
@@ -529,6 +692,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "hey here's what you can do:\n\n"
         "/miss — send 'i miss u' to the other person 💕\n"
         "/callyuke — tell Yuke you want a call 📞\n"
+        "/remember — teach me a fact or plan to remember 🧠\n"
+        "/memories — see everything I remember about you 📖\n"
+        "/forget — clear saved memories for this chat 🔄\n"
         "/pdf — export notes or math solution as a PDF 📄\n"
         "/report — get an update on how Ling is doing (for Yuke) 📊\n"
         "/yuke — hear something sweet about Yuke\n"
@@ -652,6 +818,53 @@ async def clear_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     """Clear conversation history."""
     chat_histories[update.effective_chat.id].clear()
     await update.message.reply_text("done! fresh start ✨ what's on your mind?")
+
+
+@authorized_only
+async def remember_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/remember <fact> — explicitly teach the bot something to remember long-term."""
+    chat_id = update.effective_chat.id
+    fact_text = " ".join(context.args).strip() if context.args else ""
+    if not fact_text:
+        await update.message.reply_text(
+            "Tell me what you'd like me to remember! 😊\n\n"
+            "Example:\n"
+            "`/remember I have an exam next Wednesday`\n"
+            "`/remember My favorite drink is brown sugar matcha`",
+            parse_mode="Markdown",
+        )
+        return
+
+    db_save_fact(chat_id, fact_text)
+    await update.message.reply_text(f"Got it! I saved that to my memory 🧠✨\n\n• \"{fact_text}\"")
+
+
+@authorized_only
+async def memories_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/memories — view everything the bot has remembered about you."""
+    chat_id = update.effective_chat.id
+    facts = db_get_facts(chat_id, limit=20)
+    if not facts:
+        await update.message.reply_text(
+            "I haven't saved any personal facts yet! Just talk with me or use `/remember [something]` to teach me 😊",
+            parse_mode="Markdown",
+        )
+        return
+
+    facts_formatted = "\n".join(f"• {f}" for f in facts)
+    await update.message.reply_text(
+        f"🧠 <b>Things I remember about you:</b>\n\n{escape(facts_formatted)}\n\n"
+        "<i>(I use these to understand you better during our chats 💕)</i>",
+        parse_mode="HTML",
+    )
+
+
+@authorized_only
+async def forget_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/forget — clear learned facts for this chat."""
+    chat_id = update.effective_chat.id
+    db_clear_facts(chat_id)
+    await update.message.reply_text("I've cleared all saved facts for this chat! Clean slate 🔄")
 
 
 @authorized_only
@@ -878,6 +1091,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     response = await generate_companion_response(chat_id, user_message)
     await update.message.reply_text(response)
 
+    # ── Automatic Memory & Fact Extraction ──
+    asyncio.create_task(extract_and_save_facts(chat_id, user_message))
+
     # ── Ling Distress Reporter ──
     if chat_id == LING_CHAT_ID:
         asyncio.create_task(detect_and_report_ling_distress(context.bot, user_message))
@@ -1043,16 +1259,18 @@ def main() -> None:
     async def post_init(application) -> None:
         # Set Telegram bot command menu
         await application.bot.set_my_commands([
-            ("start",  "Start chatting"),
-            ("miss",   "Send 'I miss you' to the other person 💕"),
+            ("start",    "Start chatting"),
+            ("miss",     "Send 'I miss you' to the other person 💕"),
             ("callyuke", "Tell Yuke you want a call 📞"),
-            ("report", "Get a mood report on Ling (for Yuke) 📊"),
-            ("pdf",    "Export notes or solution as PDF 📄"),
-            ("yuke",   "Hear something sweet about Yuke"),
-            ("cheer",  "Need a pick-me-up ✨"),
-            ("memory", "Revisit a special moment 📖"),
-            ("clear",  "Fresh start 🔄"),
-            ("help",   "Show help"),
+            ("remember", "Teach bot a fact to remember 🧠"),
+            ("memories", "See what bot remembers about you 📖"),
+            ("report",   "Get a mood report on Ling (for Yuke) 📊"),
+            ("pdf",      "Export notes or solution as PDF 📄"),
+            ("yuke",     "Hear something sweet about Yuke"),
+            ("cheer",    "Need a pick-me-up ✨"),
+            ("memory",   "Revisit a special moment 📖"),
+            ("clear",    "Fresh start 🔄"),
+            ("help",     "Show help"),
         ])
 
         # Good morning at 7:00 AM Cambodia time
@@ -1107,17 +1325,20 @@ def main() -> None:
     )
 
     # Register handlers
-    app.add_handler(CommandHandler("start",  start))
-    app.add_handler(CommandHandler("help",   help_command))
-    app.add_handler(CommandHandler("miss",   miss_command))
+    app.add_handler(CommandHandler("start",    start))
+    app.add_handler(CommandHandler("help",     help_command))
+    app.add_handler(CommandHandler("miss",     miss_command))
     app.add_handler(CommandHandler("callyuke", call_yuke_command))
-    app.add_handler(CommandHandler("report", ling_report_command))
-    app.add_handler(CommandHandler("ling",   ling_report_command))
-    app.add_handler(CommandHandler("pdf",    pdf_command))
-    app.add_handler(CommandHandler("yuke",   yuke_reminder))
-    app.add_handler(CommandHandler("cheer",  cheer_me_up))
-    app.add_handler(CommandHandler("memory", memory_command))
-    app.add_handler(CommandHandler("clear",  clear_memory))
+    app.add_handler(CommandHandler("remember", remember_command))
+    app.add_handler(CommandHandler("memories", memories_command))
+    app.add_handler(CommandHandler("forget",   forget_command))
+    app.add_handler(CommandHandler("report",   ling_report_command))
+    app.add_handler(CommandHandler("ling",     ling_report_command))
+    app.add_handler(CommandHandler("pdf",      pdf_command))
+    app.add_handler(CommandHandler("yuke",     yuke_reminder))
+    app.add_handler(CommandHandler("cheer",    cheer_me_up))
+    app.add_handler(CommandHandler("memory",   memory_command))
+    app.add_handler(CommandHandler("clear",    clear_memory))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
