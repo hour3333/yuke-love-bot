@@ -42,8 +42,8 @@ from google.genai import types
 # ──────────────────────────────────────────────
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-GEMINI_MODELS = tuple(dict.fromkeys((GEMINI_MODEL, "gemini-2.5-flash", "gemini-3.8-flash")))
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
+GEMINI_MODELS = tuple(dict.fromkeys((GEMINI_MODEL, "gemini-3.5-flash", "gemini-2.5-flash")))
 
 if not TELEGRAM_BOT_TOKEN:
     raise ValueError("Please set TELEGRAM_BOT_TOKEN environment variable")
