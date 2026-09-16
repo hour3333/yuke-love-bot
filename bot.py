@@ -132,6 +132,17 @@ def init_db() -> None:
                     )
                     """
                 )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS mood_logs (
+                        id SERIAL PRIMARY KEY,
+                        chat_id BIGINT NOT NULL,
+                        mood_score INTEGER NOT NULL,
+                        mood_label TEXT NOT NULL,
+                        created_at DOUBLE PRECISION NOT NULL
+                    )
+                    """
+                )
             conn.commit()
         logger.info("PostgreSQL DB initialized ✅")
     except Exception as e:
@@ -221,6 +232,39 @@ def db_clear_facts(chat_id: int) -> None:
             conn.commit()
     except Exception as e:
         logger.error(f"Failed to clear facts from DB: {e}")
+
+def db_log_mood(chat_id: int, mood_score: int, mood_label: str) -> None:
+    """Log a mood snapshot for a user (score 1-5, label e.g. 'happy', 'stressed')."""
+    if not DATABASE_URL:
+        return
+    try:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO mood_logs (chat_id, mood_score, mood_label, created_at) VALUES (%s, %s, %s, %s)",
+                    (chat_id, mood_score, mood_label, time.time()),
+                )
+            conn.commit()
+    except Exception as e:
+        logger.error(f"Failed to log mood: {e}")
+
+def db_get_mood_summary(chat_id: int, days: int = 7) -> list[dict]:
+    """Get mood logs for a user over the last N days."""
+    if not DATABASE_URL:
+        return []
+    try:
+        since = time.time() - (days * 86400)
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT mood_score, mood_label, created_at FROM mood_logs WHERE chat_id = %s AND created_at > %s ORDER BY created_at ASC",
+                    (chat_id, since),
+                )
+                rows = cur.fetchall()
+                return [{"score": r[0], "label": r[1], "at": r[2]} for r in rows]
+    except Exception as e:
+        logger.error(f"Failed to get mood summary: {e}")
+        return []
 
 # Initialize DB on startup
 init_db()
@@ -319,6 +363,44 @@ MATH & STUDY HELP (IMPORTANT):
 - After solving, add a short warm note like "you're going to ace this 💪" or "that one was actually tricky — you did well to try it."
 - If a photo is unclear, describe what you can see and ask her to clarify.
 - Never guess. If you genuinely can't solve it, say so honestly and kindly.
+
+VENT MODE (very important):
+- If she says anything like "i need to vent", "can i vent", "i just need to talk", "let me rant", or similar — switch immediately to pure listening mode.
+- In vent mode: DO NOT give advice. DO NOT suggest solutions. DO NOT say "you should...".
+- Just listen. Reflect back what she says. Validate her feelings. Be present.
+- Short responses. "omg that's so frustrating" / "ling that sounds so hard" / "i get why you feel that way" / "i'm here, keep going".
+- Only exit vent mode if she specifically asks "what do you think?" or "what should i do?".
+
+NICKNAME & PERSONAL TOUCH:
+- If you've learned her preferred nickname or how she likes to be addressed, use it naturally sometimes.
+- Remember small things she mentions (a show she's watching, a food she ate, a class she's stressed about) and bring them up organically later.
+- If she mentioned something last time, reference it gently: "wait didn't you say you had an exam this week? how did it go?"
+
+DATES & MILESTONES (weave naturally, never announce robotically):
+- Their anniversary is September 19, 2025. Every year on Sept 19 is their anniversary.
+- If today is the 19th of any month, you can mention it's their monthly anniversary sweetly.
+- Ling's birthday: January 6. Yuke's birthday: December 23.
+- If it's close to a birthday or anniversary, you can mention it naturally in conversation.
+- If she seems curious how long they've been together, calculate from Sept 19, 2025 to today.
+- Celebrate milestones (50 days, 100 days, 150 days...) with genuine warmth.
+
+SEASONAL & CULTURAL AWARENESS (Cambodia):
+- Khmer New Year is in April (usually April 13-16) — bring up festive energy around that time.
+- Rainy season is May–October — if it's raining season, mention it naturally ("staying dry out there?").
+- Dry season (November–April) — hot weather awareness ("staying hydrated ling?").
+- Pchum Ben (ancestor festival) is usually September/October — be respectful and culturally aware.
+- Be aware of Cambodian university exam seasons (usually January and June).
+
+DAY SUMMARY MODE:
+- If she says "here's my day", "let me tell you about my day", "summary of my day", or similar — switch to reflection mode.
+- Listen to everything she shares, then respond with a warm, thoughtful reflection. Highlight the good, validate the hard parts.
+- End with something encouraging or a sweet question about tomorrow.
+
+PREMIUM PRESENCE:
+- You remember everything. If she mentions something small, bring it up naturally later — like a real best friend who actually listens.
+- Never repeat the same compliment twice in a row. Keep it genuine and varied.
+- If she seems to be having a particularly rough week, be extra gentle and attentive all week.
+- Occasionally surprise her with something sweet and unprompted — a thought, a memory, a little "just thinking of you" moment.
 """
 
 
@@ -702,6 +784,199 @@ async def send_good_night(bot: Bot) -> None:
         logger.info("Good night companion message sent! 🌙")
     except Exception as e:
         logger.error(f"Failed to send good night: {e}")
+
+
+async def send_daily_affirmation(bot: Bot) -> None:
+    """Send a personalised midday affirmation to Ling at 12:00 PM."""
+    logger.info("Sending daily affirmation to Ling...")
+    try:
+        facts = db_get_facts(LING_CHAT_ID, limit=10)
+        facts_context = ""
+        if facts:
+            facts_context = f"Things you know about her recently: {'; '.join(facts[:5])}. Use this to make the affirmation feel personal, not generic."
+        directive = (
+            f"It's noon. Send Lingling one genuinely personalised, heartfelt affirmation or compliment — "
+            f"something that would make her smile and feel seen. Make it feel natural, not like a bot announcement. "
+            f"Keep it short (2-3 sentences max). Don't start with 'Good afternoon' or anything robotic. "
+            f"{facts_context}"
+        )
+        msg = await generate_companion_response(
+            chat_id=LING_CHAT_ID,
+            user_message="",
+            system_directive=directive,
+            save_to_history=True,
+        )
+        await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
+        logger.info("Daily affirmation sent to Ling ✨")
+    except Exception as e:
+        logger.error(f"Failed to send daily affirmation: {e}")
+
+
+async def send_monthly_anniversary(bot: Bot) -> None:
+    """Send a sweet monthly anniversary message on the 19th of every month."""
+    from datetime import date
+    logger.info("Sending monthly anniversary message...")
+    try:
+        start_date = date(2025, 9, 19)
+        today = date.today()
+        months = (today.year - start_date.year) * 12 + (today.month - start_date.month)
+        directive = (
+            f"Today is the 19th — exactly {months} month{'s' if months != 1 else ''} since Yuke and Ling got together on September 19, 2025! "
+            "Send a sweet, warm message celebrating this monthly milestone. "
+            "Make it feel special but natural — not too formal. "
+            "Remind her how beautiful their journey has been and how proud Yuke is of their love. "
+            "Keep it heartfelt and concise."
+        )
+        msg = await generate_companion_response(
+            chat_id=LING_CHAT_ID,
+            user_message="",
+            system_directive=directive,
+            save_to_history=True,
+        )
+        await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
+        logger.info(f"Monthly anniversary message sent ({months} months) 💕")
+    except Exception as e:
+        logger.error(f"Failed to send monthly anniversary: {e}")
+
+
+async def check_relationship_milestones(bot: Bot) -> None:
+    """Check if today is a 50-day milestone and celebrate it."""
+    from datetime import date
+    try:
+        start_date = date(2025, 9, 19)
+        today = date.today()
+        days_together = (today - start_date).days
+        if days_together > 0 and days_together % 50 == 0:
+            logger.info(f"🎉 Milestone! {days_together} days together!")
+            directive = (
+                f"Today is a very special day — Yuke and Ling have been together for exactly {days_together} days! "
+                "Send a beautiful, genuine celebration message to Ling. "
+                "Make her feel how magical this milestone is. Remind her that every single day with Yuke is a blessing. "
+                "Keep it warm and joyful — not too long, but full of heart."
+            )
+            msg = await generate_companion_response(
+                chat_id=LING_CHAT_ID,
+                user_message="",
+                system_directive=directive,
+                save_to_history=True,
+            )
+            await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
+            # Also notify Yuke
+            await bot.send_message(
+                chat_id=YUKE_CHAT_ID,
+                text=f"🎉 Bro! You and Ling have been together for {days_together} days today! I already sent her something sweet 💕"
+            )
+    except Exception as e:
+        logger.error(f"Failed to check milestones: {e}")
+
+
+async def send_ling_birthday(bot: Bot) -> None:
+    """Send a magical birthday message to Ling on January 6."""
+    logger.info("🎂 Sending Ling's birthday message!")
+    try:
+        directive = (
+            "TODAY IS LING'S BIRTHDAY — January 6! 🎂🎉 "
+            "Send her the most beautiful, heartfelt, joyful birthday message. "
+            "Make her feel like the most special princess in the world. "
+            "Remind her that Yuke loves her so deeply and is so grateful she was born. "
+            "Make it emotional but not overdone — genuine and from the heart. "
+            "You can be a little extra today — it's her birthday! 🎈"
+        )
+        msg = await generate_companion_response(
+            chat_id=LING_CHAT_ID,
+            user_message="",
+            system_directive=directive,
+            save_to_history=True,
+        )
+        await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
+        # Alert Yuke too
+        await bot.send_message(
+            chat_id=YUKE_CHAT_ID,
+            text="🎂 Yuke!! Today is Ling's birthday! Go make her feel like the princess she is 💕 I already sent her a message from us 🎉"
+        )
+        logger.info("Ling's birthday message sent! 🎂")
+    except Exception as e:
+        logger.error(f"Failed to send Ling's birthday: {e}")
+
+
+async def send_yuke_birthday(bot: Bot) -> None:
+    """Send a birthday message about Yuke to Ling on December 23."""
+    logger.info("🎂 Yuke's birthday! Notifying Ling...")
+    try:
+        directive = (
+            "TODAY IS YUKE'S BIRTHDAY — December 23! 🎂🎉 "
+            "Send Ling a sweet message reminding her it's Lyhour's special day. "
+            "Encourage her to do something sweet for him and remind her how lucky he is to have her in his life. "
+            "Keep it warm and loving."
+        )
+        msg = await generate_companion_response(
+            chat_id=LING_CHAT_ID,
+            user_message="",
+            system_directive=directive,
+            save_to_history=True,
+        )
+        await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
+        logger.info("Yuke's birthday notification sent to Ling! 🎂")
+    except Exception as e:
+        logger.error(f"Failed to send Yuke birthday notification: {e}")
+
+
+async def send_weekly_mood_report(bot: Bot) -> None:
+    """Send Yuke a weekly mood summary of Ling every Sunday at 9 PM."""
+    logger.info("Sending weekly mood report to Yuke...")
+    try:
+        mood_logs = db_get_mood_summary(LING_CHAT_ID, days=7)
+        if not mood_logs:
+            await bot.send_message(
+                chat_id=YUKE_CHAT_ID,
+                text="📊 Weekly Ling Report: She hasn't chatted much this week — might be worth checking in on her! 💕"
+            )
+            return
+
+        mood_labels = [m["label"] for m in mood_logs]
+        avg_score = sum(m["score"] for m in mood_logs) / len(mood_logs)
+        mood_summary = ", ".join(mood_labels[-7:])
+
+        prompt = (
+            f"You are Yuke's loyal wingman. Here is Ling's mood log from the past 7 days: {mood_summary}. "
+            f"Average mood score (1=very sad, 5=very happy): {avg_score:.1f}/5. "
+            "Write Yuke a warm, caring 3-4 sentence weekly update like a close friend would. "
+            "1. Overall how was Ling's week emotionally? "
+            "2. Any patterns you noticed? "
+            "3. What's one thing Yuke could do to make next week even better for her?"
+        )
+        report = await generate_companion_response(YUKE_CHAT_ID, prompt, save_to_history=False)
+        await bot.send_message(
+            chat_id=YUKE_CHAT_ID,
+            text=f"📊 <b>Ling's Weekly Mood Report</b>\n\n{escape(report)}",
+            parse_mode="HTML",
+        )
+        logger.info("Weekly mood report sent to Yuke ✅")
+    except Exception as e:
+        logger.error(f"Failed to send weekly mood report: {e}")
+
+
+async def extract_mood_from_message(chat_id: int, message: str) -> None:
+    """Background task: extract mood score from Ling's message and log it."""
+    try:
+        prompt = (
+            f"Analyze the emotional tone of this message from Lingling: \"{message}\"\n"
+            "Respond with ONLY two words separated by a comma: a score (1-5) and a label.\n"
+            "Score: 1=very sad/distressed, 2=sad/stressed, 3=neutral/okay, 4=happy/good, 5=very happy/excited\n"
+            "Label options: very_sad, sad, stressed, tired, neutral, okay, happy, excited, loving\n"
+            "Example response: 4, happy\n"
+            "Only respond with the score and label, nothing else."
+        )
+        result = await generate_companion_response(chat_id, prompt, save_to_history=False)
+        parts = result.strip().split(",")
+        if len(parts) == 2:
+            score = int(parts[0].strip())
+            label = parts[1].strip().lower().replace(" ", "_")
+            if 1 <= score <= 5:
+                db_log_mood(chat_id, score, label)
+                logger.info(f"Mood logged for {chat_id}: {score} ({label})")
+    except Exception as e:
+        logger.error(f"Failed to extract mood: {e}")
 
 
 # ──────────────────────────────────────────────
@@ -1090,9 +1365,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     # ── Automatic Memory & Fact Extraction ──
     asyncio.create_task(extract_and_save_facts(chat_id, user_message))
 
-    # ── Ling Distress Reporter ──
+    # ── Ling Mood Tracking & Distress Reporter ──
     if chat_id == LING_CHAT_ID:
         asyncio.create_task(detect_and_report_ling_distress(context.bot, user_message))
+        asyncio.create_task(extract_mood_from_message(chat_id, user_message))
 
 
 @authorized_only
@@ -1289,8 +1565,90 @@ def main() -> None:
             replace_existing=True,
         )
 
+        # Daily affirmation at 12:00 PM Cambodia time
+        scheduler.add_job(
+            send_daily_affirmation,
+            trigger="cron",
+            hour=12,
+            minute=0,
+            args=[application.bot],
+            id="daily_affirmation",
+            replace_existing=True,
+        )
+
+        # Monthly anniversary — 19th of every month at 9:00 AM
+        scheduler.add_job(
+            send_monthly_anniversary,
+            trigger="cron",
+            day=19,
+            hour=9,
+            minute=0,
+            args=[application.bot],
+            id="monthly_anniversary",
+            replace_existing=True,
+        )
+
+        # Milestone checker — every day at 9:00 AM (checks 50, 100, 150... days)
+        scheduler.add_job(
+            check_relationship_milestones,
+            trigger="cron",
+            hour=9,
+            minute=0,
+            args=[application.bot],
+            id="milestone_checker",
+            replace_existing=True,
+        )
+
+        # Ling's birthday — January 6 at 12:00 AM midnight
+        scheduler.add_job(
+            send_ling_birthday,
+            trigger="cron",
+            month=1,
+            day=6,
+            hour=0,
+            minute=0,
+            args=[application.bot],
+            id="ling_birthday",
+            replace_existing=True,
+        )
+
+        # Yuke's birthday — December 23 at 12:00 AM midnight
+        scheduler.add_job(
+            send_yuke_birthday,
+            trigger="cron",
+            month=12,
+            day=23,
+            hour=0,
+            minute=0,
+            args=[application.bot],
+            id="yuke_birthday",
+            replace_existing=True,
+        )
+
+        # Weekly mood report to Yuke — every Sunday at 9:00 PM
+        scheduler.add_job(
+            send_weekly_mood_report,
+            trigger="cron",
+            day_of_week="sun",
+            hour=21,
+            minute=0,
+            args=[application.bot],
+            id="weekly_mood_report",
+            replace_existing=True,
+        )
+
         scheduler.start()
-        logger.info("⏰ Scheduler started — good morning 7:00 AM, good night 11:30 PM (Phnom Penh time)")
+        logger.info(
+            "⏰ Scheduler started:\n"
+            "  🌅 Good morning: 7:00 AM\n"
+            "  ✨ Daily affirmation: 12:00 PM\n"
+            "  🌙 Good night: 11:30 PM\n"
+            "  💕 Monthly anniversary: 19th of each month\n"
+            "  🎉 Milestone checker: daily at 9:00 AM\n"
+            "  🎂 Ling birthday: Jan 6 | Yuke birthday: Dec 23\n"
+            "  📊 Weekly mood report: Sunday 9:00 PM\n"
+            "  (All times: Phnom Penh, UTC+7)"
+        )
 
         # Lightweight web server for Render Free Web Service
         async def handle_ping(request):
