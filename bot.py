@@ -671,18 +671,26 @@ async def generate_companion_response(
     """Generate an ultra-fast, smart companion response using conversation history and learned memories."""
     history = get_chat_history(chat_id)
 
-    # Identify user
-    speaker_info = "You are currently chatting with Ling (Lingling)." if chat_id == LING_CHAT_ID else (
-        "You are currently chatting with Yuke (Lyhour), the creator of this bot." if chat_id == YUKE_CHAT_ID else
-        "You are chatting with a user."
-    )
+    # Identify user — VERY explicitly so the bot never mixes them up
+    if chat_id == LING_CHAT_ID:
+        speaker_info = (
+            "⚠️ IMPORTANT: You are talking to LINGLING (Ling) — Yuke's girlfriend. "
+            "She is the princess. Call her Ling or Lingling. NEVER call her Yuke or bro."
+        )
+    elif chat_id == YUKE_CHAT_ID:
+        speaker_info = (
+            "⚠️ IMPORTANT: You are talking to YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. "
+            "Call him Yuke or bro. NEVER call him Ling or Lingling. He is the admin, not the princess."
+        )
+    else:
+        speaker_info = "You are chatting with an unknown user."
 
     # Load learned facts about this user and inject into prompt
     learned_facts = db_get_facts(chat_id, limit=20)
     memory_directive = ""
     if learned_facts:
         facts_lines = "\n".join(f"• {f}" for f in learned_facts)
-        memory_directive = f"\n[Important: Things you remember about this person from past conversations:\n{facts_lines}\nUse these memories naturally when relevant!]"
+        memory_directive = f"\n[Things you remember about this person:\n{facts_lines}]"
 
     # For scheduled or command tasks, format clean user prompt
     combined_directive = f"{speaker_info} {system_directive or ''} {memory_directive}".strip()
@@ -1381,11 +1389,11 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         tg_file = await context.bot.get_file(photo.file_id)
         image_bytes = await tg_file.download_as_bytearray()
 
-        # Identify speaker
+        # Identify speaker — explicitly so bot never mixes up Yuke and Ling
         if chat_id == LING_CHAT_ID:
-            speaker_info = "You are chatting with Ling (Lingling), Yuke's girlfriend."
+            speaker_info = "You are chatting with LINGLING (Ling) — Yuke's girlfriend, the princess. NEVER call her Yuke or bro."
         elif chat_id == YUKE_CHAT_ID:
-            speaker_info = "You are chatting with Yuke (Choun Lyhour), who built this bot."
+            speaker_info = "You are chatting with YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. Call him Yuke or bro. NEVER call him Ling."
         else:
             speaker_info = "You are chatting with a user."
 
@@ -1462,11 +1470,11 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         raw_mime = getattr(voice, "mime_type", "audio/ogg") or "audio/ogg"
         mime_type = raw_mime.split(";")[0].strip() if ";" in raw_mime else raw_mime
 
-        # Identify speaker
+        # Identify speaker — explicitly so bot never mixes up Yuke and Ling
         if chat_id == LING_CHAT_ID:
-            speaker_info = "You are chatting with Ling (Lingling), Yuke's girlfriend."
+            speaker_info = "You are chatting with LINGLING (Ling) — Yuke's girlfriend, the princess. NEVER call her Yuke or bro."
         elif chat_id == YUKE_CHAT_ID:
-            speaker_info = "You are chatting with Yuke (Choun Lyhour), who built this bot."
+            speaker_info = "You are chatting with YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. Call him Yuke or bro. NEVER call him Ling."
         else:
             speaker_info = "You are chatting with a user."
 
