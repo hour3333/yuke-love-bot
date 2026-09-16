@@ -42,8 +42,8 @@ from google.genai import types
 # ──────────────────────────────────────────────
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-GEMINI_MODELS = tuple(dict.fromkeys((GEMINI_MODEL, "gemini-3.8-flash")))
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODELS = tuple(dict.fromkeys((GEMINI_MODEL, "gemini-2.5-flash", "gemini-3.8-flash")))
 
 if not TELEGRAM_BOT_TOKEN:
     raise ValueError("Please set TELEGRAM_BOT_TOKEN environment variable")
@@ -87,9 +87,9 @@ logger = logging.getLogger(__name__)
 # ──────────────────────────────────────────────
 gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Store rolling chat history per user chat (up to 16 messages)
+# Store rolling chat history per user chat (up to 30 messages)
 chat_histories = defaultdict(list)
-MAX_HISTORY_MESSAGES = 16
+MAX_HISTORY_MESSAGES = 30
 
 # ──────────────────────────────────────────────
 # Persistent Memory (PostgreSQL Cloud Database)
@@ -327,13 +327,13 @@ def build_gemini_config(
     model_name: str,
     *,
     system_instruction: str = SYSTEM_PROMPT,
-    max_output_tokens: int = 220,
+    max_output_tokens: int = 400,
 ) -> types.GenerateContentConfig:
-    """Build a low-latency config compatible with Gemini 3 models."""
+    """Build a high-intelligence config for smarter, more thoughtful responses."""
     thinking_level = (
-        "low"
-        if model_name in {"gemini-3.7-flash", "gemini-3.8-flash"}
-        else "minimal"
+        "high"
+        if model_name in {"gemini-2.5-flash", "gemini-2.5-pro"}
+        else "low"
     )
     return types.GenerateContentConfig(
         system_instruction=system_instruction,
@@ -346,7 +346,7 @@ async def generate_gemini_response(
     contents,
     *,
     system_instruction: str = SYSTEM_PROMPT,
-    max_output_tokens: int = 220,
+    max_output_tokens: int = 400,
 ) -> str:
     """Generate through Gemini without blocking Telegram's event loop."""
     last_error = None
@@ -601,7 +601,7 @@ async def generate_companion_response(
     )
 
     # Load learned facts about this user and inject into prompt
-    learned_facts = db_get_facts(chat_id, limit=10)
+    learned_facts = db_get_facts(chat_id, limit=20)
     memory_directive = ""
     if learned_facts:
         facts_lines = "\n".join(f"• {f}" for f in learned_facts)
