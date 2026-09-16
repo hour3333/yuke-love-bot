@@ -13,7 +13,8 @@ with memory!
 import os
 import re
 import time
-import sqlite3
+import psycopg2
+import psycopg2.extras
 import asyncio
 import logging
 import tempfile
@@ -91,82 +92,102 @@ chat_histories = defaultdict(list)
 MAX_HISTORY_MESSAGES = 16
 
 # ──────────────────────────────────────────────
-# Persistent Memory (SQLite Database)
+# Persistent Memory (PostgreSQL Cloud Database)
 # ──────────────────────────────────────────────
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_memory.db")
+DATABASE_URL = os.environ.get("DATABASE_URL")
+
+def get_db_conn():
+    """Get a PostgreSQL connection."""
+    return psycopg2.connect(DATABASE_URL, sslmode="require")
+
 
 def init_db() -> None:
-    """Initialize persistent SQLite database tables for chat history and learned facts."""
+    """Initialize persistent PostgreSQL database tables for chat history and learned facts."""
+    if not DATABASE_URL:
+        logger.warning("DATABASE_URL not set — memory will not persist across restarts!")
+        return
     try:
-        with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS messages (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    chat_id INTEGER NOT NULL,
-                    role TEXT NOT NULL,
-                    text TEXT NOT NULL,
-                    created_at REAL NOT NULL
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS messages (
+                        id SERIAL PRIMARY KEY,
+                        chat_id BIGINT NOT NULL,
+                        role TEXT NOT NULL,
+                        text TEXT NOT NULL,
+                        created_at DOUBLE PRECISION NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS facts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    chat_id INTEGER NOT NULL,
-                    fact TEXT NOT NULL UNIQUE,
-                    category TEXT DEFAULT 'general',
-                    created_at REAL NOT NULL
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS facts (
+                        id SERIAL PRIMARY KEY,
+                        chat_id BIGINT NOT NULL,
+                        fact TEXT NOT NULL,
+                        category TEXT DEFAULT 'general',
+                        created_at DOUBLE PRECISION NOT NULL,
+                        UNIQUE(chat_id, fact)
+                    )
+                    """
                 )
-                """
-            )
             conn.commit()
+        logger.info("PostgreSQL DB initialized ✅")
     except Exception as e:
         logger.error(f"Failed to init DB: {e}")
 
 def db_save_message(chat_id: int, role: str, text: str) -> None:
-    """Save a conversation message to persistent DB."""
+    """Save a conversation message to persistent cloud DB."""
+    if not DATABASE_URL:
+        return
     try:
-        with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "INSERT INTO messages (chat_id, role, text, created_at) VALUES (?, ?, ?, ?)",
-                (chat_id, role, text, time.time()),
-            )
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO messages (chat_id, role, text, created_at) VALUES (%s, %s, %s, %s)",
+                    (chat_id, role, text, time.time()),
+                )
             conn.commit()
     except Exception as e:
         logger.error(f"Failed to save message to DB: {e}")
 
 def db_load_recent_history(chat_id: int, limit: int = 16) -> list[dict]:
-    """Load the most recent conversation messages from DB."""
+    """Load the most recent conversation messages from cloud DB."""
+    if not DATABASE_URL:
+        return []
     try:
-        with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT role, text FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
-                (chat_id, limit),
-            )
-            rows = cursor.fetchall()
-            return [{"role": r[0], "text": r[1]} for r in reversed(rows)]
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT role, text FROM messages WHERE chat_id = %s ORDER BY id DESC LIMIT %s",
+                    (chat_id, limit),
+                )
+                rows = cur.fetchall()
+                return [{"role": r[0], "text": r[1]} for r in reversed(rows)]
     except Exception as e:
         logger.error(f"Failed to load history from DB: {e}")
         return []
 
 def db_save_fact(chat_id: int, fact: str, category: str = "general") -> bool:
     """Save a learned fact about the user. Returns True if newly added, False if duplicate."""
+    if not DATABASE_URL:
+        return False
     fact_clean = fact.strip()
     if not fact_clean:
         return False
     try:
-        with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "INSERT OR IGNORE INTO facts (chat_id, fact, category, created_at) VALUES (?, ?, ?, ?)",
-                (chat_id, fact_clean, category, time.time()),
-            )
-            inserted = cursor.rowcount > 0
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO facts (chat_id, fact, category, created_at)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (chat_id, fact) DO NOTHING
+                    """,
+                    (chat_id, fact_clean, category, time.time()),
+                )
+                inserted = cur.rowcount > 0
             conn.commit()
             return inserted
     except Exception as e:
@@ -174,25 +195,29 @@ def db_save_fact(chat_id: int, fact: str, category: str = "general") -> bool:
         return False
 
 def db_get_facts(chat_id: int, limit: int = 15) -> list[str]:
-    """Get saved/learned facts for a user."""
+    """Get saved/learned facts for a user from cloud DB."""
+    if not DATABASE_URL:
+        return []
     try:
-        with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT fact FROM facts WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
-                (chat_id, limit),
-            )
-            return [r[0] for r in cursor.fetchall()]
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT fact FROM facts WHERE chat_id = %s ORDER BY id DESC LIMIT %s",
+                    (chat_id, limit),
+                )
+                return [r[0] for r in cur.fetchall()]
     except Exception as e:
         logger.error(f"Failed to get facts from DB: {e}")
         return []
 
 def db_clear_facts(chat_id: int) -> None:
     """Clear learned facts for a user."""
+    if not DATABASE_URL:
+        return
     try:
-        with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM facts WHERE chat_id = ?", (chat_id,))
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM facts WHERE chat_id = %s", (chat_id,))
             conn.commit()
     except Exception as e:
         logger.error(f"Failed to clear facts from DB: {e}")
@@ -812,9 +837,9 @@ async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 @authorized_only
 async def clear_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Clear conversation history."""
+    """Clear only the in-memory cache (cloud DB history is preserved forever)."""
     chat_histories[update.effective_chat.id].clear()
-    await update.message.reply_text("done! fresh start ✨ what's on your mind?")
+    await update.message.reply_text("ok fresh start ✨ (don't worry, i still remember everything in my heart 💕)")
 
 
 @authorized_only
