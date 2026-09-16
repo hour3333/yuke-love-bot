@@ -1576,12 +1576,12 @@ def main() -> None:
             replace_existing=True,
         )
 
-        # Monthly anniversary — 19th of every month at 9:00 AM
+        # Monthly anniversary — 19th of every month at 12:00 AM (midnight)
         scheduler.add_job(
             send_monthly_anniversary,
             trigger="cron",
             day=19,
-            hour=9,
+            hour=0,
             minute=0,
             args=[application.bot],
             id="monthly_anniversary",
