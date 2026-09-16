@@ -409,18 +409,13 @@ def build_gemini_config(
     model_name: str,
     *,
     system_instruction: str = SYSTEM_PROMPT,
-    max_output_tokens: int = 400,
+    max_output_tokens: int = 180,
 ) -> types.GenerateContentConfig:
-    """Build a high-intelligence config for smarter, more thoughtful responses."""
-    thinking_level = (
-        "high"
-        if model_name in {"gemini-2.5-flash", "gemini-2.5-pro"}
-        else "low"
-    )
+    """Build a fast chat config — no thinking overhead for instant replies."""
     return types.GenerateContentConfig(
         system_instruction=system_instruction,
         max_output_tokens=max_output_tokens,
-        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+        thinking_config=types.ThinkingConfig(thinking_budget=0),
     )
 
 
@@ -428,7 +423,7 @@ async def generate_gemini_response(
     contents,
     *,
     system_instruction: str = SYSTEM_PROMPT,
-    max_output_tokens: int = 400,
+    max_output_tokens: int = 180,
 ) -> str:
     """Generate through Gemini without blocking Telegram's event loop."""
     last_error = None
