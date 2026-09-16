@@ -42,8 +42,14 @@ from google.genai import types
 # ──────────────────────────────────────────────
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
-GEMINI_MODELS = tuple(dict.fromkeys((GEMINI_MODEL, "gemini-3.5-flash", "gemini-2.5-flash")))
+_raw_model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite")
+# If 3.5 or invalid model is passed, map to ultra-fast 2.5-flash-lite
+if "3.5" in _raw_model:
+    GEMINI_MODEL = "gemini-2.5-flash-lite"
+else:
+    GEMINI_MODEL = _raw_model
+
+GEMINI_MODELS = tuple(dict.fromkeys((GEMINI_MODEL, "gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash")))
 
 if not TELEGRAM_BOT_TOKEN:
     raise ValueError("Please set TELEGRAM_BOT_TOKEN environment variable")
@@ -96,9 +102,12 @@ MAX_HISTORY_MESSAGES = 30
 # ──────────────────────────────────────────────
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
+# In-memory facts cache to make fact retrieval instantaneous (0ms) without blocking queries
+_facts_cache = defaultdict(list)
+
 def get_db_conn():
-    """Get a PostgreSQL connection."""
-    return psycopg2.connect(DATABASE_URL, sslmode="require")
+    """Get a PostgreSQL connection with a short timeout so queries never hang."""
+    return psycopg2.connect(DATABASE_URL, sslmode="require", connect_timeout=4)
 
 
 def init_db() -> None:
@@ -182,10 +191,12 @@ def db_load_recent_history(chat_id: int, limit: int = 16) -> list[dict]:
 
 def db_save_fact(chat_id: int, fact: str, category: str = "general") -> bool:
     """Save a learned fact about the user. Returns True if newly added, False if duplicate."""
-    if not DATABASE_URL:
-        return False
     fact_clean = fact.strip()
     if not fact_clean:
+        return False
+    if fact_clean not in _facts_cache[chat_id]:
+        _facts_cache[chat_id].insert(0, fact_clean)
+    if not DATABASE_URL:
         return False
     try:
         with get_db_conn() as conn:
@@ -206,7 +217,9 @@ def db_save_fact(chat_id: int, fact: str, category: str = "general") -> bool:
         return False
 
 def db_get_facts(chat_id: int, limit: int = 15) -> list[str]:
-    """Get saved/learned facts for a user from cloud DB."""
+    """Get saved/learned facts for a user instantly from memory cache (0ms) or cloud DB."""
+    if chat_id in _facts_cache and _facts_cache[chat_id]:
+        return _facts_cache[chat_id][:limit]
     if not DATABASE_URL:
         return []
     try:
@@ -216,13 +229,16 @@ def db_get_facts(chat_id: int, limit: int = 15) -> list[str]:
                     "SELECT fact FROM facts WHERE chat_id = %s ORDER BY id DESC LIMIT %s",
                     (chat_id, limit),
                 )
-                return [r[0] for r in cur.fetchall()]
+                facts = [r[0] for r in cur.fetchall()]
+                _facts_cache[chat_id] = facts
+                return facts
     except Exception as e:
         logger.error(f"Failed to get facts from DB: {e}")
         return []
 
 def db_clear_facts(chat_id: int) -> None:
     """Clear learned facts for a user."""
+    _facts_cache[chat_id].clear()
     if not DATABASE_URL:
         return
     try:
@@ -409,21 +425,23 @@ def build_gemini_config(
     model_name: str,
     *,
     system_instruction: str = SYSTEM_PROMPT,
-    max_output_tokens: int = 180,
+    max_output_tokens: int = 150,
 ) -> types.GenerateContentConfig:
-    """Build a fast chat config — no thinking overhead for instant replies."""
-    return types.GenerateContentConfig(
-        system_instruction=system_instruction,
-        max_output_tokens=max_output_tokens,
-        thinking_config=types.ThinkingConfig(thinking_budget=0),
-    )
+    """Build an ultra-fast chat config — no thinking overhead for instant sub-second replies."""
+    config_args = {
+        "system_instruction": system_instruction,
+        "max_output_tokens": max_output_tokens,
+    }
+    if "2.5" in model_name:
+        config_args["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+    return types.GenerateContentConfig(**config_args)
 
 
 async def generate_gemini_response(
     contents,
     *,
     system_instruction: str = SYSTEM_PROMPT,
-    max_output_tokens: int = 180,
+    max_output_tokens: int = 150,
 ) -> str:
     """Generate through Gemini without blocking Telegram's event loop."""
     last_error = None
@@ -447,7 +465,7 @@ async def generate_gemini_response(
                     f"Gemini attempt {attempt + 1}/2 with {model_name} failed: {e}"
                 )
                 if attempt < 1:
-                    await asyncio.sleep(0.2)
+                    await asyncio.sleep(0.05)
 
     raise RuntimeError(f"All Gemini models failed: {last_error}")
 
@@ -698,7 +716,8 @@ async def generate_companion_response(
 
     if save_to_history:
         history.append({"role": "user", "text": user_message})
-        db_save_message(chat_id, "user", user_message)
+        # Save message to cloud DB in background — don't block Telegram reply
+        asyncio.create_task(asyncio.to_thread(db_save_message, chat_id, "user", user_message))
         # Keep only the configured rolling window in RAM
         if len(history) > MAX_HISTORY_MESSAGES:
             history = history[-MAX_HISTORY_MESSAGES:]
@@ -729,7 +748,8 @@ async def generate_companion_response(
         bot_reply = bot_reply or "I'm right here with you, Lingling! 💕 Tell me what's on your mind."
         if save_to_history:
             history.append({"role": "model", "text": bot_reply})
-            db_save_message(chat_id, "model", bot_reply)
+            # Save reply to cloud DB in background — don't block Telegram reply
+            asyncio.create_task(asyncio.to_thread(db_save_message, chat_id, "model", bot_reply))
         return bot_reply
     except Exception as e:
         logger.error(f"All Gemini models failed: {e}")
