@@ -26,7 +26,7 @@ def test_config_constants():
     assert config.LING_CHAT_ID in config.AUTHORIZED_CHAT_IDS
     assert config.YUKE_CHAT_ID in config.AUTHORIZED_CHAT_IDS
     assert config.TIMEZONE.zone == "Asia/Phnom_Penh"
-    assert "gemini-2.5-flash" in config.GEMINI_MODELS
+    assert "gemini-3.6-flash" in config.GEMINI_MODELS
 
 
 def test_database_in_memory_fallback():
@@ -138,14 +138,14 @@ def test_pdf_text_cleaner():
 
 
 def test_user_identity_detection():
-    """Test requirement 1 & 2: get_user_role correctly distinguishes owner, girlfriend, and unknown."""
+    """Test requirement 1 & 2: get_user_role correctly distinguishes yuke, lingling, and unknown."""
     # 1. Owner account
-    assert config.get_user_role(config.OWNER_USER_ID) == "owner"
-    assert config.get_user_role(5350669125) == "owner"
+    assert config.get_user_role(config.OWNER_USER_ID) == "yuke"
+    assert config.get_user_role(5350669125) == "yuke"
 
     # 2. Girlfriend account
-    assert config.get_user_role(config.GIRLFRIEND_USER_ID) == "girlfriend"
-    assert config.get_user_role(1249877933) == "girlfriend"
+    assert config.get_user_role(config.GIRLFRIEND_USER_ID) == "lingling"
+    assert config.get_user_role(1249877933) == "lingling"
 
     # 3. Third/unknown account
     assert config.get_user_role(9999999999) == "unknown"
@@ -242,7 +242,7 @@ def test_myid_command_all_three_accounts():
         await bot.my_id_command(owner_update, MagicMock())
         owner_text = owner_update.effective_message.reply_text.call_args[0][0]
         assert str(config.OWNER_USER_ID) in owner_text
-        assert "owner" in owner_text
+        assert "YUKE" in owner_text.upper()
 
         # 2. Girlfriend running /myid
         gf_update = MagicMock()
@@ -251,7 +251,7 @@ def test_myid_command_all_three_accounts():
         await bot.my_id_command(gf_update, MagicMock())
         gf_text = gf_update.effective_message.reply_text.call_args[0][0]
         assert str(config.GIRLFRIEND_USER_ID) in gf_text
-        assert "girlfriend" in gf_text
+        assert "LINGLING" in gf_text.upper()
 
         # 3. Unknown user running /myid
         unknown_update = MagicMock()
@@ -260,6 +260,163 @@ def test_myid_command_all_three_accounts():
         await bot.my_id_command(unknown_update, MagicMock())
         unknown_text = unknown_update.effective_message.reply_text.call_args[0][0]
         assert "999111222" in unknown_text
-        assert "unknown" in unknown_text
+        assert "UNKNOWN" in unknown_text.upper()
 
     asyncio.run(_test())
+
+
+def test_whoami_command_all_three_accounts():
+    """Test /whoami returns exact requested format: user ID and detected role."""
+    import asyncio
+    import bot
+    from unittest.mock import AsyncMock, MagicMock
+
+    async def _test():
+        # 1. Yuke
+        yuke_update = MagicMock()
+        yuke_update.effective_user.id = config.OWNER_USER_ID
+        yuke_update.effective_message.reply_text = AsyncMock()
+        await bot.whoami_command(yuke_update, MagicMock())
+        yuke_text = yuke_update.effective_message.reply_text.call_args[0][0]
+        assert yuke_text == f"Your Telegram ID: {config.OWNER_USER_ID}\nDetected role: YUKE"
+
+        # 2. Lingling
+        ling_update = MagicMock()
+        ling_update.effective_user.id = config.GIRLFRIEND_USER_ID
+        ling_update.effective_message.reply_text = AsyncMock()
+        await bot.whoami_command(ling_update, MagicMock())
+        ling_text = ling_update.effective_message.reply_text.call_args[0][0]
+        assert ling_text == f"Your Telegram ID: {config.GIRLFRIEND_USER_ID}\nDetected role: LINGLING"
+
+        # 3. Unknown
+        unk_update = MagicMock()
+        unk_update.effective_user.id = 888777666
+        unk_update.effective_message.reply_text = AsyncMock()
+        await bot.whoami_command(unk_update, MagicMock())
+        unk_text = unk_update.effective_message.reply_text.call_args[0][0]
+        assert unk_text == "Your Telegram ID: 888777666\nDetected role: UNKNOWN"
+
+    asyncio.run(_test())
+
+
+def test_dynamic_system_prompts():
+    """Test dynamic system prompts per role."""
+    prompt_yuke = config.get_system_prompt_for_role("yuke")
+    assert "CURRENT SPEAKER: YUKE" in prompt_yuke or "texting you right now is YUKE" in prompt_yuke
+    assert "treat her like the princess" not in prompt_yuke
+
+    prompt_ling = config.get_system_prompt_for_role("lingling")
+    assert "texting you right now is LINGLING" in prompt_ling
+    assert "treat her like the princess" in prompt_ling
+
+    prompt_unk = config.get_system_prompt_for_role("unknown")
+    assert "Do NOT reveal private relationship information" in prompt_unk
+
+
+def test_validate_and_sanitize_response():
+    """Test post-processing validation guard preventing role and name confusion."""
+    # Yuke texting: AI mistakenly produced Lingling or romantic phrases directed at Yuke
+    bad_reply_1 = "Lingling, I had a little hiccup connecting to my thoughts, but never forget: Yuke loves you endlessly, and I'm right here whenever you need me 💕"
+    sanitized_1 = ai_service.validate_and_sanitize_response(bad_reply_1, "yuke")
+    assert "Lingling" not in sanitized_1
+    assert "Yuke loves you" not in sanitized_1
+    assert "Yuke" in sanitized_1
+
+    bad_reply_2 = "Lingling, how are you doing today? Yuke loves you so much!"
+    sanitized_2 = ai_service.validate_and_sanitize_response(bad_reply_2, "yuke")
+    assert "Lingling" not in sanitized_2
+    assert "Yuke loves you" not in sanitized_2
+
+    # Lingling texting: AI mistakenly called her Yuke or bro
+    bad_reply_3 = "Hey Yuke, what's up bro! How's it going?"
+    sanitized_3 = ai_service.validate_and_sanitize_response(bad_reply_3, "lingling")
+    assert "bro" not in sanitized_3
+    assert "Hey Yuke" not in sanitized_3
+    assert "Lingling" in sanitized_3
+
+
+def test_chat_histories_per_user_isolation():
+    """Verify chat histories are separated per user ID."""
+    hist_yuke = ai_service.get_chat_history(config.OWNER_USER_ID)
+    hist_ling = ai_service.get_chat_history(config.GIRLFRIEND_USER_ID)
+    assert hist_yuke is not hist_ling
+
+    hist_yuke.append({"role": "user", "text": "test yuke message"})
+    assert not any(m["text"] == "test yuke message" for m in hist_ling)
+
+
+def test_fallback_response_for_yuke_on_exception():
+    """Verify companion response error fallback treats Yuke as Yuke, never as Lingling."""
+    import asyncio
+    from unittest.mock import patch
+
+    async def _test():
+        with patch("ai_service.generate_gemini_response", side_effect=Exception("API timeout")):
+            reply = await ai_service.generate_companion_response(
+                chat_id=config.OWNER_USER_ID,
+                user_message="hi",
+                user_id=config.OWNER_USER_ID,
+            )
+            assert "Lingling" not in reply
+            assert "Yuke loves you" not in reply
+            assert "Yuke" in reply
+
+    asyncio.run(_test())
+
+
+def test_yuke_hi_scenario_with_mocked_gemini():
+    """Verify Yuke saying 'hi' receives system_instruction for Yuke and sanitizes hallucinations."""
+    import asyncio
+    from unittest.mock import patch, AsyncMock
+
+    async def _test():
+        mock_generate = AsyncMock(return_value="Hey Yuke! What's going on bro?")
+        with patch("ai_service.generate_gemini_response", mock_generate):
+            reply = await ai_service.generate_companion_response(
+                chat_id=config.OWNER_USER_ID,
+                user_message="hi",
+                user_id=config.OWNER_USER_ID,
+            )
+            # Verify system instruction was passed as SYSTEM_PROMPT_YUKE
+            call_kwargs = mock_generate.call_args[1]
+            assert "system_instruction" in call_kwargs
+            assert "CURRENT SPEAKER: YUKE" in call_kwargs["system_instruction"] or "texting you right now is YUKE" in call_kwargs["system_instruction"]
+            assert "Lingling" not in reply
+            assert "Yuke" in reply
+
+        # Even if Gemini hallucinates "Lingling", sanitizer prevents it from reaching Yuke
+        mock_hallucinating = AsyncMock(return_value="Lingling, I was just thinking of you! Yuke loves you endlessly 💕")
+        with patch("ai_service.generate_gemini_response", mock_hallucinating):
+            reply2 = await ai_service.generate_companion_response(
+                chat_id=config.OWNER_USER_ID,
+                user_message="hi",
+                user_id=config.OWNER_USER_ID,
+            )
+            assert "Lingling" not in reply2
+            assert "Yuke loves you" not in reply2
+
+    asyncio.run(_test())
+
+
+def test_lingling_hi_scenario_with_mocked_gemini():
+    """Verify Lingling saying 'hi' receives system_instruction for Lingling."""
+    import asyncio
+    from unittest.mock import patch, AsyncMock
+
+    async def _test():
+        mock_generate = AsyncMock(return_value="Hey Lingling 💕 How is your day going?")
+        with patch("ai_service.generate_gemini_response", mock_generate):
+            reply = await ai_service.generate_companion_response(
+                chat_id=config.GIRLFRIEND_USER_ID,
+                user_message="hi",
+                user_id=config.GIRLFRIEND_USER_ID,
+            )
+            call_kwargs = mock_generate.call_args[1]
+            assert "system_instruction" in call_kwargs
+            assert "texting you right now is LINGLING" in call_kwargs["system_instruction"]
+            assert "bro" not in reply
+            assert "Lingling" in reply
+
+    asyncio.run(_test())
+
+

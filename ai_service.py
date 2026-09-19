@@ -32,6 +32,7 @@ from config import (
     FONT_FILE,
     FONT_URL,
     get_user_role,
+    get_system_prompt_for_role,
 )
 from database import (
     db_save_message,
@@ -78,7 +79,7 @@ def build_gemini_config(
         "max_output_tokens": max_output_tokens,
     }
     if use_thinking:
-        if any(v in model_name for v in ("3.5", "3.7", "3.8")):
+        if any(v in model_name for v in ("3.5", "3.6", "3.7", "3.8")):
             config_args["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
         elif "2.5" in model_name:
             config_args["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
@@ -120,6 +121,41 @@ async def generate_gemini_response(
     raise RuntimeError(f"All Gemini models failed: {last_error}")
 
 
+def validate_and_sanitize_response(reply: str, role: str) -> str:
+    """
+    Response validation & sanitization guard:
+    Ensures the bot never confuses Yuke and Lingling in the final text.
+    """
+    import re
+    if not reply:
+        return reply
+
+    clean = reply.strip()
+
+    if role in ("yuke", "owner"):
+        # Catch specific old fallback glitch
+        if "hiccup connecting to my thoughts" in clean and ("Lingling" in clean or "Yuke loves you" in clean):
+            return "Hey Yuke, I had a little hiccup connecting to my thoughts bro, but I'm right here whenever you need me!"
+
+        # If the reply mistakenly starts with "Lingling," or "Ling,"
+        clean = re.sub(r"^(hey\s+)?(lingling|ling)[,!.]?\s*", "Hey Yuke, ", clean, flags=re.IGNORECASE)
+        # If it says "Yuke loves you" or similar, fix perspective
+        clean = re.sub(
+            r"\b(never\s+forget[:\s]+)?(remember\s+)?(that\s+)?yuke\s+loves\s+you(\s+endlessly)?\b",
+            "I've got your back bro",
+            clean,
+            flags=re.IGNORECASE,
+        )
+        clean = re.sub(r"\bprincess\b", "bro", clean, flags=re.IGNORECASE)
+
+    elif role in ("lingling", "girlfriend"):
+        # If the reply mistakenly starts with "Hey Yuke," or "bro,"
+        clean = re.sub(r"^(hey\s+)?(yuke|bro|lyhour)[,!.]?\s*", "Hey Lingling, ", clean, flags=re.IGNORECASE)
+        clean = re.sub(r"\bbro\b", "girl", clean, flags=re.IGNORECASE)
+
+    return clean
+
+
 async def generate_companion_response(
     chat_id: int,
     user_message: str,
@@ -129,33 +165,33 @@ async def generate_companion_response(
 ) -> str:
     """
     Generate an intelligent companion response using conversation history and learned memories.
-    Identifies speaker role strictly using Telegram user_id.
+    Identifies speaker role strictly using Telegram user_id and dynamically selects system prompt.
     """
-    history = get_chat_history(chat_id)
-
-    # Explicit role-based identity assignment so Miu never confuses Yuke and Lingling
     target_user_id = user_id if user_id is not None else chat_id
     role = get_user_role(target_user_id)
+    history = get_chat_history(target_user_id)
 
-    if role == "girlfriend":
+    # Dynamic role-based system instruction
+    system_instruction = get_system_prompt_for_role(role)
+
+    # Contextual speaker banner
+    if role in ("lingling", "girlfriend"):
         speaker_info = (
-            "⚠️ IMPORTANT: You are talking to LINGLING (Ling) — Yuke's girlfriend. "
-            "She is the princess. Call her Ling or Lingling. NEVER call her Yuke or bro."
+            "⚠️ CURRENT SPEAKER: LINGLING (Ling) — Yuke's girlfriend, princess. "
+            "Call her Ling or Lingling. NEVER call her Yuke or bro."
         )
-    elif role == "owner":
+    elif role in ("yuke", "owner"):
         speaker_info = (
-            "⚠️ IMPORTANT: You are talking to YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. "
-            "Call him Yuke or bro. NEVER call him Ling or Lingling. He is the admin, not the princess."
+            "⚠️ CURRENT SPEAKER: YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. "
+            "Call him Yuke or bro. NEVER call him Ling or Lingling."
         )
     else:
         speaker_info = (
-            "You are chatting with a guest / friend. Be friendly, polite, smart, and helpful. "
-            "If they ask, you are Miu, an intelligent AI companion created by Yuke. "
-            "Help them with anything they ask, and keep your tone warm, natural, and respectful."
+            "⚠️ CURRENT SPEAKER: UNKNOWN user. Be polite, general, and do not disclose private details."
         )
 
     # Load learned facts about user and append as memory directive
-    learned_facts = db_get_facts(chat_id, limit=20)
+    learned_facts = db_get_facts(target_user_id, limit=20)
     memory_directive = ""
     if learned_facts:
         facts_lines = "\n".join(f"• {f}" for f in learned_facts)
@@ -169,14 +205,13 @@ async def generate_companion_response(
     if save_to_history and has_user_text:
         clean_user_text = user_message.strip()
         history.append({"role": "user", "text": clean_user_text})
-        asyncio.create_task(asyncio.to_thread(db_save_message, chat_id, "user", clean_user_text))
+        asyncio.create_task(asyncio.to_thread(db_save_message, target_user_id, "user", clean_user_text))
         if len(history) > MAX_HISTORY_MESSAGES:
             history = history[-MAX_HISTORY_MESSAGES:]
-            chat_histories[chat_id] = history
+            chat_histories[target_user_id] = history
 
     # Build Gemini conversation turns
     contents = []
-    # Include recent conversation turns prior to this prompt
     history_turns = history[:-1] if (save_to_history and has_user_text) else history
     for turn in history_turns:
         gemini_role = "user" if turn["role"] == "user" else "model"
@@ -187,7 +222,6 @@ async def generate_companion_response(
             )
         )
 
-    # Current prompt as final turn
     contents.append(
         types.Content(
             role="user",
@@ -196,15 +230,26 @@ async def generate_companion_response(
     )
 
     try:
-        bot_reply = await generate_gemini_response(contents)
-        bot_reply = bot_reply or "I'm right here with you, Lingling! 💕 Tell me what's on your mind."
+        bot_reply = await generate_gemini_response(
+            contents,
+            system_instruction=system_instruction,
+        )
+        if not bot_reply:
+            if role in ("yuke", "owner"):
+                bot_reply = "Hey Yuke! I'm right here bro, what's on your mind? 😄"
+            elif role in ("lingling", "girlfriend"):
+                bot_reply = "I'm right here with you, Lingling! 💕 Tell me what's on your mind."
+            else:
+                bot_reply = "Hello! I'm here. How can I help you today?"
+
+        bot_reply = validate_and_sanitize_response(bot_reply, role)
 
         if save_to_history:
             history.append({"role": "model", "text": bot_reply})
-            asyncio.create_task(asyncio.to_thread(db_save_message, chat_id, "model", bot_reply))
+            asyncio.create_task(asyncio.to_thread(db_save_message, target_user_id, "model", bot_reply))
             if len(history) > MAX_HISTORY_MESSAGES:
                 history = history[-MAX_HISTORY_MESSAGES:]
-                chat_histories[chat_id] = history
+                chat_histories[target_user_id] = history
         return bot_reply
     except Exception as e:
         logger.error(f"Failed to generate companion reply: {e}")
@@ -213,10 +258,11 @@ async def generate_companion_response(
     if save_to_history and has_user_text and history and history[-1]["role"] == "user":
         history.pop()
 
-    return (
-        "Lingling, I had a little hiccup connecting to my thoughts, but never forget: "
-        "Yuke loves you endlessly, and I'm right here whenever you need me 💕"
-    )
+    if role in ("yuke", "owner"):
+        return "Hey Yuke, I had a little hiccup connecting to my thoughts bro, but I'm right here whenever you need me!"
+    elif role in ("lingling", "girlfriend"):
+        return "Lingling, I had a little hiccup connecting to my thoughts, but never forget: Yuke loves you endlessly, and I'm right here whenever you need me 💕"
+    return "I had a temporary issue connecting to my thoughts. Please try texting me again in a moment!"
 
 
 async def detect_and_report_ling_distress(bot: Bot, ling_message: str) -> None:
@@ -286,9 +332,9 @@ async def extract_and_save_facts(chat_id: int, user_message: str, user_id: Optio
 
     target_user_id = user_id if user_id is not None else chat_id
     role = get_user_role(target_user_id)
-    if role == "girlfriend":
+    if role in ("lingling", "girlfriend"):
         speaker = "Ling"
-    elif role == "owner":
+    elif role in ("yuke", "owner"):
         speaker = "Yuke"
     else:
         return
@@ -315,7 +361,7 @@ async def extract_and_save_facts(chat_id: int, user_message: str, user_id: Optio
             if line_s.upper().startswith("FACT:"):
                 fact = line_s[5:].strip()
                 if fact and len(fact) > 3 and "NONE" not in fact.upper():
-                    if db_save_fact(chat_id, fact):
+                    if db_save_fact(target_user_id, fact):
                         logger.info(f"🧠 Learned new fact for {speaker}: {fact}")
     except Exception as e:
         logger.warning(f"Fact extraction skipped: {e}")

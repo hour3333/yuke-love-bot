@@ -41,6 +41,7 @@ from config import (
     AUTHORIZED_USER_IDS,
     AUTHORIZED_CHAT_IDS,
     get_user_role,
+    get_system_prompt_for_role,
     RELATIONSHIP_START_YEAR,
     RELATIONSHIP_START_MONTH,
     RELATIONSHIP_START_DAY,
@@ -60,6 +61,7 @@ from ai_service import (
     get_chat_history,
     generate_gemini_response,
     generate_companion_response,
+    validate_and_sanitize_response,
     detect_and_report_ling_distress,
     extract_and_save_facts,
     extract_mood_from_message,
@@ -102,8 +104,23 @@ def authorized_only(handler):
 # Setup & Identity Inspection Command
 # (Open to all so owner/girlfriend can find their ID during setup)
 # ──────────────────────────────────────────────
-async def my_id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def whoami_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Show the user's Telegram user ID and detected role for setup/debugging."""
+    user = update.effective_user
+    if not user or not update.effective_message:
+        return
+
+    user_id = user.id
+    role = get_user_role(user_id)
+    response = (
+        f"Your Telegram ID: {user_id}\n"
+        f"Detected role: {role.upper()}"
+    )
+    await update.effective_message.reply_text(response)
+
+
+async def my_id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show detailed Telegram user ID and detected role."""
     user = update.effective_user
     if not user or not update.effective_message:
         return
@@ -113,12 +130,12 @@ async def my_id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     response = (
         f"🆔 <b>Your Telegram User ID:</b> <code>{user_id}</code>\n"
-        f"👤 <b>Detected Role:</b> <code>{role}</code>\n\n"
+        f"👤 <b>Detected Role:</b> <code>{role.upper()}</code>\n\n"
     )
-    if role == "owner":
-        response += "👑 You are recognized as the <b>Owner</b> (Yuke)."
-    elif role == "girlfriend":
-        response += "👑 You are recognized as the <b>Girlfriend</b> (Lingling)."
+    if role in ("yuke", "owner"):
+        response += "👑 You are recognized as <b>Yuke</b> (Owner)."
+    elif role in ("lingling", "girlfriend"):
+        response += "👑 You are recognized as <b>Lingling</b> (Girlfriend)."
     else:
         response += "🔒 You are currently <b>unrecognized</b> (unknown user).\nTo gain access, configure your User ID in the bot environment."
 
@@ -359,7 +376,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     role = get_user_role(user.id)
 
-    if role == "owner":
+    if role in ("yuke", "owner"):
         welcome = (
             "Hey Yuke! 👑\n\n"
             "Bot is live and private for you and Lingling.\n\n"
@@ -373,7 +390,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "/memory — Revisit a special memory 📖\n"
             "/website — View anniversary website 🌐\n"
             "/clear — Fresh conversation start 🔄\n"
-            "/myid — Check your Telegram ID 🆔\n"
+            "/whoami — Check your Telegram ID & role 🆔\n"
             "/help — Show all commands"
         )
     else:
@@ -389,7 +406,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "/pdf — Save notes as PDF 📄\n"
             "/website — View our anniversary website 🌐\n"
             "/clear — Fresh start 🔄\n"
-            "/myid — Check your Telegram ID 🆔\n\n"
+            "/whoami — Check your Telegram ID & role 🆔\n\n"
             "we can talk about literally anything\n"
             "how are you doing rn?"
         )
@@ -400,7 +417,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /help command with role-appropriate options."""
     role = get_user_role(update.effective_user.id)
-    if role == "owner":
+    if role in ("yuke", "owner"):
         help_text = (
             "👑 <b>Owner Commands (Yuke):</b>\n\n"
             "/report — Get an update on how Ling is doing 📊\n"
@@ -409,7 +426,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "/pdf — Export notes or math solution as PDF 📄\n"
             "/memory — Revisit a special relationship moment 📖\n"
             "/clear — Fresh start for conversation 🔄\n"
-            "/myid — Show your Telegram User ID 🆔\n\n"
+            "/whoami — Show your Telegram User ID and role 🆔\n\n"
             "Tip: Text 'tell Ling ...' to relay a message to her!"
         )
     else:
@@ -423,7 +440,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "/website — Open our 1-Year Anniversary website 🌐\n"
             "/memory — Revisit a special memory 📖\n"
             "/clear — Fresh start for our chat 🔄\n"
-            "/myid — Show your Telegram User ID 🆔\n\n"
+            "/whoami — Show your Telegram User ID and role 🆔\n\n"
             "Tip: Text 'tell Yuke ...' to relay a message to him!"
         )
     await update.effective_message.reply_text(help_text, parse_mode="HTML")
@@ -434,7 +451,7 @@ async def miss_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     """Handle /miss — sends 'I miss you' to the other partner based on role."""
     role = get_user_role(update.effective_user.id)
 
-    if role == "owner":
+    if role in ("yuke", "owner"):
         try:
             await context.bot.send_message(
                 chat_id=GIRLFRIEND_USER_ID,
@@ -446,7 +463,7 @@ async def miss_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             logger.error(f"Failed to send miss to Ling: {e}")
             await update.effective_message.reply_text("oops something went wrong 😅")
 
-    elif role == "girlfriend":
+    elif role in ("lingling", "girlfriend"):
         try:
             await context.bot.send_message(
                 chat_id=OWNER_USER_ID,
@@ -465,7 +482,7 @@ async def miss_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def call_yuke_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /callyuke — notify Yuke that Ling wants to call (Girlfriend only)."""
     role = get_user_role(update.effective_user.id)
-    if role != "girlfriend":
+    if role not in ("lingling", "girlfriend"):
         await update.effective_message.reply_text("This command is only for Ling 💕")
         return
 
@@ -579,7 +596,7 @@ async def pdf_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def ling_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/report or /ling — Yuke gets an update on how Ling is feeling (Owner-only)."""
     role = get_user_role(update.effective_user.id)
-    if role != "owner":
+    if role not in ("yuke", "owner"):
         await update.effective_message.reply_text("This report is only for Yuke 💕")
         return
 
@@ -614,7 +631,7 @@ async def ling_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def website_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /website or /anniversary command — send link to the 1-Year Anniversary website."""
     role = get_user_role(update.effective_user.id)
-    if role == "girlfriend":
+    if role in ("lingling", "girlfriend"):
         text = (
             "✨ *Our 1-Year Anniversary Website* 💕\n\n"
             "Lyhour made something very special for you, Lingling! "
@@ -647,12 +664,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     role = get_user_role(user_id)
     chat_id = update.effective_chat.id
     user_message = update.effective_message.text
-    logger.info(f"Received message from user {user_id} (role={role}): {user_message}")
+    logger.info(f"Telegram User ID: {user_id} | Detected role: {role.upper()} | Message: {user_message}")
 
     msg_lower = user_message.lower().strip()
 
-    # ── RELAY FEATURE: Owner → Girlfriend ──
-    if role == "owner":
+    # ── RELAY FEATURE: Yuke → Lingling ──
+    if role in ("yuke", "owner"):
         relay_content = None
         for pattern in RELAY_TO_LING_PATTERNS:
             match = re.search(pattern, msg_lower, re.IGNORECASE)
@@ -729,8 +746,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await update.effective_message.reply_text(f"📊 {report}")
             return
 
-    # ── RELAY FEATURE: Girlfriend → Owner ──
-    if role == "girlfriend":
+    # ── RELAY FEATURE: Lingling → Yuke ──
+    if role in ("lingling", "girlfriend"):
         relay_content = None
         for pattern in RELAY_TO_YUKE_PATTERNS:
             match = re.search(pattern, msg_lower, re.IGNORECASE)
@@ -806,7 +823,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     # ── Background Tasks: Facts Extraction & Mood Monitoring ──
     asyncio.create_task(extract_and_save_facts(chat_id, user_message, user_id=user_id))
-    if role == "girlfriend":
+    if role in ("lingling", "girlfriend"):
         asyncio.create_task(detect_and_report_ling_distress(context.bot, user_message))
         asyncio.create_task(extract_mood_from_message(chat_id, user_message))
 
@@ -819,9 +836,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     user_id = update.effective_user.id
     role = get_user_role(user_id)
-    chat_id = update.effective_chat.id
     caption = update.effective_message.caption or ""
-    logger.info(f"Received photo from user {user_id} (role={role}), caption: '{caption}'")
+    logger.info(f"Telegram User ID: {user_id} | Detected role: {role.upper()} | Photo caption: '{caption}'")
 
     await update.effective_message.chat.send_action("typing")
 
@@ -830,12 +846,12 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         tg_file = await context.bot.get_file(photo.file_id)
         image_bytes = await tg_file.download_as_bytearray()
 
-        if role == "girlfriend":
+        if role in ("lingling", "girlfriend"):
             speaker_info = "You are chatting with LINGLING (Ling) — Yuke's girlfriend, the princess. NEVER call her Yuke or bro."
-        elif role == "owner":
+        elif role in ("yuke", "owner"):
             speaker_info = "You are chatting with YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. Call him Yuke or bro. NEVER call him Ling."
         else:
-            speaker_info = "You are chatting with a guest / friend. Be friendly, polite, smart, and helpful."
+            speaker_info = "You are chatting with an unknown guest. Be polite and general."
 
         if caption:
             prompt_text = (
@@ -866,20 +882,31 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         ]
 
         try:
-            response_text = await generate_gemini_response(contents, max_output_tokens=600)
-            response_text = response_text or "omg what is this 😭"
+            response_text = await generate_gemini_response(
+                contents,
+                system_instruction=get_system_prompt_for_role(role),
+                max_output_tokens=600,
+            )
+            if not response_text:
+                if role in ("yuke", "owner"):
+                    response_text = "Got your photo bro! 📸"
+                elif role in ("lingling", "girlfriend"):
+                    response_text = "omg what is this 😭"
+                else:
+                    response_text = "Thanks for the photo!"
+            response_text = validate_and_sanitize_response(response_text, role)
         except Exception as e:
             logger.error(f"Gemini vision attempt failed: {e}")
             response_text = "omg i can't see the photo properly 😅 try sending it again?"
 
         history_note = f"[sent a photo{': ' + caption if caption else ''}]"
-        history = get_chat_history(chat_id)
+        history = get_chat_history(user_id)
         history.append({"role": "user", "text": history_note})
         history.append({"role": "model", "text": response_text})
 
         await update.effective_message.reply_text(response_text)
 
-        if role == "girlfriend" and caption:
+        if role in ("lingling", "girlfriend") and caption:
             asyncio.create_task(detect_and_report_ling_distress(context.bot, f"[Photo caption: {caption}]"))
 
     except Exception as e:
@@ -895,12 +922,11 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     user_id = update.effective_user.id
     role = get_user_role(user_id)
-    chat_id = update.effective_chat.id
     voice = update.effective_message.voice or update.effective_message.audio
     if not voice:
         return
 
-    logger.info(f"Received voice message from user {user_id} (role={role}), duration: {getattr(voice, 'duration', 0)}s")
+    logger.info(f"Telegram User ID: {user_id} | Detected role: {role.upper()} | Voice duration: {getattr(voice, 'duration', 0)}s")
     await update.effective_message.chat.send_action("typing")
 
     try:
@@ -909,12 +935,12 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         raw_mime = getattr(voice, "mime_type", "audio/ogg") or "audio/ogg"
         mime_type = raw_mime.split(";")[0].strip() if ";" in raw_mime else raw_mime
 
-        if role == "girlfriend":
+        if role in ("lingling", "girlfriend"):
             speaker_info = "You are chatting with LINGLING (Ling) — Yuke's girlfriend, the princess. NEVER call her Yuke or bro."
-        elif role == "owner":
+        elif role in ("yuke", "owner"):
             speaker_info = "You are chatting with YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. Call him Yuke or bro. NEVER call him Ling."
         else:
-            speaker_info = "You are chatting with a guest / friend. Be friendly, polite, smart, and helpful."
+            speaker_info = "You are chatting with an unknown guest. Be polite and general."
 
         prompt_text = (
             f"[{speaker_info}]\n"
@@ -938,19 +964,30 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         ]
 
         try:
-            response_text = await generate_gemini_response(contents, max_output_tokens=600)
-            response_text = response_text or "i heard your voice message! 💕"
+            response_text = await generate_gemini_response(
+                contents,
+                system_instruction=get_system_prompt_for_role(role),
+                max_output_tokens=600,
+            )
+            if not response_text:
+                if role in ("yuke", "owner"):
+                    response_text = "Got your voice message bro! 🎙️"
+                elif role in ("lingling", "girlfriend"):
+                    response_text = "i heard your voice message! 💕"
+                else:
+                    response_text = "I heard your voice message!"
+            response_text = validate_and_sanitize_response(response_text, role)
         except Exception as e:
             logger.error(f"Gemini voice processing failed: {e}")
             response_text = "omg i had trouble loading your voice message 😅 could you try sending it again?"
 
-        history = get_chat_history(chat_id)
+        history = get_chat_history(user_id)
         history.append({"role": "user", "text": "[sent a voice message]"})
         history.append({"role": "model", "text": response_text})
 
         await update.effective_message.reply_text(response_text)
 
-        if role == "girlfriend":
+        if role in ("lingling", "girlfriend"):
             asyncio.create_task(detect_and_report_ling_distress(context.bot, f"[Voice message from Ling: {response_text}]"))
 
     except Exception as e:
@@ -1002,6 +1039,7 @@ def main() -> None:
             ("memory",      "Revisit a special moment 📖"),
             ("website",     "Our 1-Year Anniversary Website 🌐"),
             ("clear",       "Fresh start 🔄"),
+            ("whoami",      "Check your Telegram ID & role 🆔"),
             ("myid",        "Show your Telegram User ID 🆔"),
             ("help",        "Show help"),
         ])
@@ -1138,7 +1176,8 @@ def main() -> None:
         .build()
     )
 
-    # Setup & Debugging command (accessible by anyone so IDs can be discovered)
+    # Setup & Debugging commands (accessible by anyone so IDs can be discovered)
+    app.add_handler(CommandHandler("whoami", whoami_command))
     app.add_handler(CommandHandler("myid", my_id_command))
 
     # Register authenticated commands
