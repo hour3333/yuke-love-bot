@@ -42,14 +42,16 @@ from google.genai import types
 # ──────────────────────────────────────────────
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-_raw_model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite")
-# If 3.5 or invalid model is passed, map to ultra-fast 2.5-flash-lite
-if "3.5" in _raw_model:
-    GEMINI_MODEL = "gemini-2.5-flash-lite"
-else:
-    GEMINI_MODEL = _raw_model
-
-GEMINI_MODELS = tuple(dict.fromkeys((GEMINI_MODEL, "gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash")))
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
+GEMINI_MODELS = tuple(dict.fromkeys((
+    GEMINI_MODEL,
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+)))
 
 if not TELEGRAM_BOT_TOKEN:
     raise ValueError("Please set TELEGRAM_BOT_TOKEN environment variable")
@@ -425,15 +427,19 @@ def build_gemini_config(
     model_name: str,
     *,
     system_instruction: str = SYSTEM_PROMPT,
-    max_output_tokens: int = 150,
+    max_output_tokens: int = 250,
+    use_thinking: bool = True,
 ) -> types.GenerateContentConfig:
     """Build an ultra-fast chat config — no thinking overhead for instant sub-second replies."""
     config_args = {
         "system_instruction": system_instruction,
         "max_output_tokens": max_output_tokens,
     }
-    if "2.5" in model_name:
-        config_args["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+    if use_thinking:
+        if any(v in model_name for v in ("3.5", "3.7", "3.8")):
+            config_args["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
+        elif "2.5" in model_name:
+            config_args["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
     return types.GenerateContentConfig(**config_args)
 
 
@@ -441,12 +447,12 @@ async def generate_gemini_response(
     contents,
     *,
     system_instruction: str = SYSTEM_PROMPT,
-    max_output_tokens: int = 150,
+    max_output_tokens: int = 250,
 ) -> str:
     """Generate through Gemini without blocking Telegram's event loop."""
     last_error = None
     for model_name in GEMINI_MODELS:
-        for attempt in range(2):
+        for use_thinking in (True, False):
             try:
                 response = await asyncio.to_thread(
                     gemini_client.models.generate_content,
@@ -456,16 +462,17 @@ async def generate_gemini_response(
                         model_name,
                         system_instruction=system_instruction,
                         max_output_tokens=max_output_tokens,
+                        use_thinking=use_thinking,
                     ),
                 )
-                return (response.text or "").strip()
+                if response and response.text:
+                    return response.text.strip()
             except Exception as e:
                 last_error = e
                 logger.warning(
-                    f"Gemini attempt {attempt + 1}/2 with {model_name} failed: {e}"
+                    f"Gemini {model_name} (thinking={use_thinking}) failed: {e}"
                 )
-                if attempt < 1:
-                    await asyncio.sleep(0.05)
+                await asyncio.sleep(0.05)
 
     raise RuntimeError(f"All Gemini models failed: {last_error}")
 
@@ -1222,6 +1229,28 @@ async def ling_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
 
 
+@authorized_only
+async def website_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /website or /anniversary command — send link to the 1-Year Anniversary website."""
+    chat_id = update.effective_chat.id
+    if chat_id == LING_CHAT_ID:
+        text = (
+            "✨ *Our 1-Year Anniversary Website* 💕\n\n"
+            "Lyhour made something very special for you, Lingling! "
+            "365 days of our love story — from our first date at RUPP to late-night calls, "
+            "inside jokes, and memories across all 12 months. ❤️\n\n"
+            "🌐 *Open our website here:*\n"
+            "https://hour3333.github.io/yukelingling.love/\n\n"
+            "Happy 1-Year Anniversary, princess! 🥂✨"
+        )
+    else:
+        text = (
+            "✨ *1-Year Anniversary Website* 💕\n\n"
+            "Here is the link to you and Ling's website:\n"
+            "🌐 https://hour3333.github.io/yukelingling.love/\n\n"
+            "Happy 1-Year Anniversary! 365 days of you two together! ❤️"
+        )
+    await update.message.reply_text(text, parse_mode="Markdown")
 
 
 # Patterns to detect when Yuke wants to relay a message to Ling
@@ -1547,6 +1576,18 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 # ──────────────────────────────────────────────
 # Main Application
 # ──────────────────────────────────────────────
+async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log errors caused by updates and gracefully inform user."""
+    logger.error(f"Exception while handling an update: {context.error}", exc_info=context.error)
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text(
+                "sorry, i had a little trouble just now 😅 please try texting me again!"
+            )
+        except Exception:
+            pass
+
+
 def main() -> None:
     """Start the bot."""
     scheduler = AsyncIOScheduler(timezone=TIMEZONE)
@@ -1562,6 +1603,7 @@ def main() -> None:
             ("yuke",     "Hear something sweet about Yuke"),
             ("cheer",    "Need a pick-me-up ✨"),
             ("memory",   "Revisit a special moment 📖"),
+            ("website",  "Our 1-Year Anniversary Website 🌐"),
             ("clear",    "Fresh start 🔄"),
             ("help",     "Show help"),
         ])
@@ -1666,7 +1708,7 @@ def main() -> None:
             "  🌅 Good morning: 7:00 AM\n"
             "  ✨ Daily affirmation: 12:00 PM\n"
             "  🌙 Good night: 11:30 PM\n"
-            "  💕 Monthly anniversary: 19th of each month\n"
+            "  💕 Monthly anniversary: 19th of each month (12:00 AM)\n"
             "  🎉 Milestone checker: daily at 9:00 AM\n"
             "  🎂 Ling birthday: Jan 6 | Yuke birthday: Dec 23\n"
             "  📊 Weekly mood report: Sunday 9:00 PM\n"
@@ -1710,10 +1752,13 @@ def main() -> None:
     app.add_handler(CommandHandler("yuke",     yuke_reminder))
     app.add_handler(CommandHandler("cheer",    cheer_me_up))
     app.add_handler(CommandHandler("memory",   memory_command))
+    app.add_handler(CommandHandler("website",  website_command))
+    app.add_handler(CommandHandler("anniversary", website_command))
     app.add_handler(CommandHandler("clear",    clear_memory))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
+    app.add_error_handler(global_error_handler)
 
     logger.info("💕 Ling's Companion Bot is running! Waiting for messages...")
     app.run_polling(
