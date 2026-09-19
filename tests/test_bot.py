@@ -135,3 +135,131 @@ def test_pdf_text_cleaner():
     # Characters with ord <= 0xFFFF are kept, high plane emojis filtered
     for ch in cleaned:
         assert ord(ch) <= 0xFFFF
+
+
+def test_user_identity_detection():
+    """Test requirement 1 & 2: get_user_role correctly distinguishes owner, girlfriend, and unknown."""
+    # 1. Owner account
+    assert config.get_user_role(config.OWNER_USER_ID) == "owner"
+    assert config.get_user_role(5350669125) == "owner"
+
+    # 2. Girlfriend account
+    assert config.get_user_role(config.GIRLFRIEND_USER_ID) == "girlfriend"
+    assert config.get_user_role(1249877933) == "girlfriend"
+
+    # 3. Third/unknown account
+    assert config.get_user_role(9999999999) == "unknown"
+    assert config.get_user_role(12345) == "unknown"
+    assert config.get_user_role(None) == "unknown"
+
+
+def test_access_control_three_accounts():
+    """Test requirement 3 & 9: Verify owner, girlfriend, and unknown accounts access."""
+    import asyncio
+    import bot
+    from unittest.mock import AsyncMock, MagicMock
+
+    async def _test():
+        handler_called = False
+
+        @bot.authorized_only
+        async def sample_handler(update, context):
+            nonlocal handler_called
+            handler_called = True
+
+        # Scenario 1: Unknown user
+        mock_unknown_update = MagicMock()
+        mock_unknown_update.effective_user.id = 9876543210
+        mock_unknown_update.effective_message.reply_text = AsyncMock()
+
+        handler_called = False
+        await sample_handler(mock_unknown_update, MagicMock())
+        assert handler_called is False
+        mock_unknown_update.effective_message.reply_text.assert_called_once_with(
+            "Sorry, this is a private bot. ❤️"
+        )
+
+        # Scenario 2: Owner account
+        mock_owner_update = MagicMock()
+        mock_owner_update.effective_user.id = config.OWNER_USER_ID
+        mock_owner_update.effective_message.reply_text = AsyncMock()
+
+        handler_called = False
+        await sample_handler(mock_owner_update, MagicMock())
+        assert handler_called is True
+        mock_owner_update.effective_message.reply_text.assert_not_called()
+
+        # Scenario 3: Girlfriend account
+        mock_gf_update = MagicMock()
+        mock_gf_update.effective_user.id = config.GIRLFRIEND_USER_ID
+        mock_gf_update.effective_message.reply_text = AsyncMock()
+
+        handler_called = False
+        await sample_handler(mock_gf_update, MagicMock())
+        assert handler_called is True
+        mock_gf_update.effective_message.reply_text.assert_not_called()
+
+    asyncio.run(_test())
+
+
+def test_role_restricted_features():
+    """Test requirement 4 & 6: Owner cannot access girlfriend-only, and girlfriend cannot access owner-only."""
+    import asyncio
+    import bot
+    from unittest.mock import AsyncMock, MagicMock
+
+    async def _test():
+        # 1. /report is Owner-only
+        mock_gf_update = MagicMock()
+        mock_gf_update.effective_user.id = config.GIRLFRIEND_USER_ID
+        mock_gf_update.effective_message.reply_text = AsyncMock()
+
+        await bot.ling_report_command(mock_gf_update, MagicMock())
+        mock_gf_update.effective_message.reply_text.assert_called_once_with("This report is only for Yuke 💕")
+
+        # 2. /callyuke is Girlfriend-only
+        mock_owner_update = MagicMock()
+        mock_owner_update.effective_user.id = config.OWNER_USER_ID
+        mock_owner_update.effective_message.reply_text = AsyncMock()
+
+        await bot.call_yuke_command(mock_owner_update, MagicMock())
+        mock_owner_update.effective_message.reply_text.assert_called_once_with("This command is only for Ling 💕")
+
+    asyncio.run(_test())
+
+
+def test_myid_command_all_three_accounts():
+    """Test requirement 8: /myid works for owner, girlfriend, and unknown accounts."""
+    import asyncio
+    import bot
+    from unittest.mock import AsyncMock, MagicMock
+
+    async def _test():
+        # 1. Owner running /myid
+        owner_update = MagicMock()
+        owner_update.effective_user.id = config.OWNER_USER_ID
+        owner_update.effective_message.reply_text = AsyncMock()
+        await bot.my_id_command(owner_update, MagicMock())
+        owner_text = owner_update.effective_message.reply_text.call_args[0][0]
+        assert str(config.OWNER_USER_ID) in owner_text
+        assert "owner" in owner_text
+
+        # 2. Girlfriend running /myid
+        gf_update = MagicMock()
+        gf_update.effective_user.id = config.GIRLFRIEND_USER_ID
+        gf_update.effective_message.reply_text = AsyncMock()
+        await bot.my_id_command(gf_update, MagicMock())
+        gf_text = gf_update.effective_message.reply_text.call_args[0][0]
+        assert str(config.GIRLFRIEND_USER_ID) in gf_text
+        assert "girlfriend" in gf_text
+
+        # 3. Unknown user running /myid
+        unknown_update = MagicMock()
+        unknown_update.effective_user.id = 999111222
+        unknown_update.effective_message.reply_text = AsyncMock()
+        await bot.my_id_command(unknown_update, MagicMock())
+        unknown_text = unknown_update.effective_message.reply_text.call_args[0][0]
+        assert "999111222" in unknown_text
+        assert "unknown" in unknown_text
+
+    asyncio.run(_test())

@@ -16,31 +16,34 @@ The project has been refactored into a clean, modular, and maintainable architec
 
 ---
 
-## 🔒 Privacy & Access Control
+## 🔒 Telegram User ID Identity System & Privacy
 
-This bot is strictly private and restricted to two authorized Telegram users:
-- **Lingling (Ling)**: Chat ID `1249877933`
-- **Yuke (Lyhour)**: Chat ID `5350669125`
+The bot identifies users strictly by their immutable Telegram `user_id` (`update.effective_user.id`), not by first/last names or usernames:
 
-Any unauthorized user attempting to message the bot will be politely blocked (`"sorry, this bot is private 💕"`).
+* **Owner (`owner`)**: Configured via `OWNER_USER_ID` (Default: `5350669125`)
+* **Girlfriend (`girlfriend`)**: Configured via `GIRLFRIEND_USER_ID` (Default: `1249877933`)
+* **Unknown (`unknown`)**: Anyone else attempting to interact with private commands receives:
+  `"Sorry, this is a private bot. ❤️"`
+  No private data, names, or relationship details are disclosed.
 
 ---
 
-## 📋 Available Commands
+## 📋 Commands by Role
 
-| Command | Description |
-| :--- | :--- |
-| `/start` | Welcome message tailored specifically for Yuke or Lingling |
-| `/help` | List of all available bot commands |
-| `/miss` | Sends a sweet "I miss you" notification to the other partner |
-| `/callyuke` | Ling notifies Yuke that she wants him to call her |
-| `/report` or `/ling` | Yuke gets an intelligent emotional status and mood summary of Ling |
-| `/pdf` | Exports recent chat notes, solutions, or explanations as a styled PDF |
-| `/yuke` | Reminds Ling how much Yuke loves and values her |
-| `/cheer` | Comforting words and encouragement when feeling down or stressed |
-| `/memory` | Revisits special memories from their relationship |
-| `/website` | Link to their custom 1-Year Anniversary website |
-| `/clear` | Starts a fresh conversation window without deleting persistent memories |
+| Command | Allowed Role | Description |
+| :--- | :--- | :--- |
+| `/myid` | Everyone | Shows your real Telegram `user_id` and detected role for setup/debugging |
+| `/start` | Owner / Girlfriend | Tailored greeting dashboard matching your user role |
+| `/help` | Owner / Girlfriend | Role-appropriate command list |
+| `/report` or `/ling` | Owner only | Yuke gets an intelligent emotional status & mood summary of Ling |
+| `/callyuke` | Girlfriend only | Ling notifies Yuke that she wants him to call her |
+| `/miss` | Owner / Girlfriend | Sends "I miss you" to the other partner |
+| `/pdf` | Owner / Girlfriend | Exports recent chat notes, solutions, or explanations as a styled PDF |
+| `/yuke` | Owner / Girlfriend | Reminds Ling how much Yuke loves and values her |
+| `/cheer` | Owner / Girlfriend | Comforting words and encouragement when feeling down or stressed |
+| `/memory` | Owner / Girlfriend | Revisits special memories from their relationship |
+| `/website` | Owner / Girlfriend | Link to their custom 1-Year Anniversary website |
+| `/clear` | Owner / Girlfriend | Starts a fresh conversation window without deleting persistent memories |
 
 ---
 

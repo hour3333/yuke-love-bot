@@ -5,6 +5,7 @@ for his girlfriend Ling (Lingling).
 
 Main Telegram bot application handling commands, messages, media,
 scheduled milestones, and health check web server.
+Enforces strict user identity based on Telegram user_id.
 """
 
 import os
@@ -33,9 +34,13 @@ from config import (
     DATABASE_URL,
     PORT,
     TIMEZONE,
+    OWNER_USER_ID,
+    GIRLFRIEND_USER_ID,
     LING_CHAT_ID,
     YUKE_CHAT_ID,
+    AUTHORIZED_USER_IDS,
     AUTHORIZED_CHAT_IDS,
+    get_user_role,
     RELATIONSHIP_START_YEAR,
     RELATIONSHIP_START_MONTH,
     RELATIONSHIP_START_DAY,
@@ -75,18 +80,49 @@ logger = logging.getLogger(__name__)
 # Access Control Decorator
 # ──────────────────────────────────────────────
 def authorized_only(handler):
-    """Ensure only authorized users (Yuke & Ling) can use this private bot."""
+    """
+    Ensure only authorized users (Owner & Girlfriend) can use this private bot.
+    Strictly verifies incoming update.effective_user.id against registered user IDs.
+    Unknown users receive a polite rejection without disclosing private details.
+    """
     @wraps(handler)
     async def wrapped(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        chat = update.effective_chat
-        if chat is None or chat.id not in AUTHORIZED_CHAT_IDS:
+        user = update.effective_user
+        if user is None or get_user_role(user.id) == "unknown":
             message = update.effective_message
             if message is not None:
-                await message.reply_text("sorry, this bot is private 💕")
+                await message.reply_text("Sorry, this is a private bot. ❤️")
             return
         await handler(update, context)
 
     return wrapped
+
+
+# ──────────────────────────────────────────────
+# Setup & Identity Inspection Command
+# (Open to all so owner/girlfriend can find their ID during setup)
+# ──────────────────────────────────────────────
+async def my_id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show the user's Telegram user ID and detected role for setup/debugging."""
+    user = update.effective_user
+    if not user or not update.effective_message:
+        return
+
+    user_id = user.id
+    role = get_user_role(user_id)
+
+    response = (
+        f"🆔 <b>Your Telegram User ID:</b> <code>{user_id}</code>\n"
+        f"👤 <b>Detected Role:</b> <code>{role}</code>\n\n"
+    )
+    if role == "owner":
+        response += "👑 You are recognized as the <b>Owner</b> (Yuke)."
+    elif role == "girlfriend":
+        response += "👑 You are recognized as the <b>Girlfriend</b> (Lingling)."
+    else:
+        response += "🔒 You are currently <b>unrecognized</b> (unknown user).\nTo gain access, configure your User ID in the bot environment."
+
+    await update.effective_message.reply_text(response, parse_mode="HTML")
 
 
 # ──────────────────────────────────────────────
@@ -103,12 +139,13 @@ async def send_good_morning(bot: Bot) -> None:
             "Keep it warm, upbeat, and concise."
         )
         msg = await generate_companion_response(
-            chat_id=LING_CHAT_ID,
+            chat_id=GIRLFRIEND_USER_ID,
             user_message="Good morning!",
             system_directive=directive,
             save_to_history=True,
+            user_id=GIRLFRIEND_USER_ID,
         )
-        await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
+        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
         logger.info("Good morning companion message sent! 🌅")
     except Exception as e:
         logger.error(f"Failed to send good morning: {e}")
@@ -124,12 +161,13 @@ async def send_good_night(bot: Bot) -> None:
             "so much and is probably dreaming of her. Wish her sweet dreams."
         )
         msg = await generate_companion_response(
-            chat_id=LING_CHAT_ID,
+            chat_id=GIRLFRIEND_USER_ID,
             user_message="Good night!",
             system_directive=directive,
             save_to_history=True,
+            user_id=GIRLFRIEND_USER_ID,
         )
-        await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
+        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
         logger.info("Good night companion message sent! 🌙")
     except Exception as e:
         logger.error(f"Failed to send good night: {e}")
@@ -139,7 +177,7 @@ async def send_daily_affirmation(bot: Bot) -> None:
     """Send a personalised midday affirmation to Ling at 12:00 PM."""
     logger.info("Sending daily affirmation to Ling...")
     try:
-        facts = db_get_facts(LING_CHAT_ID, limit=10)
+        facts = db_get_facts(GIRLFRIEND_USER_ID, limit=10)
         facts_context = ""
         if facts:
             facts_context = f"Things you know about her recently: {'; '.join(facts[:5])}. Use this to make the affirmation feel personal, not generic."
@@ -150,12 +188,13 @@ async def send_daily_affirmation(bot: Bot) -> None:
             f"{facts_context}"
         )
         msg = await generate_companion_response(
-            chat_id=LING_CHAT_ID,
+            chat_id=GIRLFRIEND_USER_ID,
             user_message="",
             system_directive=directive,
             save_to_history=True,
+            user_id=GIRLFRIEND_USER_ID,
         )
-        await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
+        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
         logger.info("Daily affirmation sent to Ling ✨")
     except Exception as e:
         logger.error(f"Failed to send daily affirmation: {e}")
@@ -176,12 +215,13 @@ async def send_monthly_anniversary(bot: Bot) -> None:
             "Keep it heartfelt and concise."
         )
         msg = await generate_companion_response(
-            chat_id=LING_CHAT_ID,
+            chat_id=GIRLFRIEND_USER_ID,
             user_message="",
             system_directive=directive,
             save_to_history=True,
+            user_id=GIRLFRIEND_USER_ID,
         )
-        await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
+        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
         logger.info(f"Monthly anniversary message sent ({months} months) 💕")
     except Exception as e:
         logger.error(f"Failed to send monthly anniversary: {e}")
@@ -202,15 +242,16 @@ async def check_relationship_milestones(bot: Bot) -> None:
                 "Keep it warm and joyful — not too long, but full of heart."
             )
             msg = await generate_companion_response(
-                chat_id=LING_CHAT_ID,
+                chat_id=GIRLFRIEND_USER_ID,
                 user_message="",
                 system_directive=directive,
                 save_to_history=True,
+                user_id=GIRLFRIEND_USER_ID,
             )
-            await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
-            # Also notify Yuke
+            await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
+            # Also notify Owner
             await bot.send_message(
-                chat_id=YUKE_CHAT_ID,
+                chat_id=OWNER_USER_ID,
                 text=f"🎉 Bro! You and Ling have been together for {days_together} days today! I already sent her something sweet 💕",
             )
     except Exception as e:
@@ -230,14 +271,15 @@ async def send_ling_birthday(bot: Bot) -> None:
             "You can be a little extra today — it's her birthday! 🎈"
         )
         msg = await generate_companion_response(
-            chat_id=LING_CHAT_ID,
+            chat_id=GIRLFRIEND_USER_ID,
             user_message="",
             system_directive=directive,
             save_to_history=True,
+            user_id=GIRLFRIEND_USER_ID,
         )
-        await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
+        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
         await bot.send_message(
-            chat_id=YUKE_CHAT_ID,
+            chat_id=OWNER_USER_ID,
             text="🎂 Yuke!! Today is Ling's birthday! Go make her feel like the princess she is 💕 I already sent her a message from us 🎉",
         )
         logger.info("Ling's birthday message sent! 🎂")
@@ -256,12 +298,13 @@ async def send_yuke_birthday(bot: Bot) -> None:
             "Keep it warm and loving."
         )
         msg = await generate_companion_response(
-            chat_id=LING_CHAT_ID,
+            chat_id=GIRLFRIEND_USER_ID,
             user_message="",
             system_directive=directive,
             save_to_history=True,
+            user_id=GIRLFRIEND_USER_ID,
         )
-        await bot.send_message(chat_id=LING_CHAT_ID, text=msg)
+        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
         logger.info("Yuke's birthday notification sent to Ling! 🎂")
     except Exception as e:
         logger.error(f"Failed to send Yuke birthday notification: {e}")
@@ -271,10 +314,10 @@ async def send_weekly_mood_report(bot: Bot) -> None:
     """Send Yuke a weekly mood summary of Ling every Sunday at 9 PM."""
     logger.info("Sending weekly mood report to Yuke...")
     try:
-        mood_logs = db_get_mood_summary(LING_CHAT_ID, days=7)
+        mood_logs = db_get_mood_summary(GIRLFRIEND_USER_ID, days=7)
         if not mood_logs:
             await bot.send_message(
-                chat_id=YUKE_CHAT_ID,
+                chat_id=OWNER_USER_ID,
                 text="📊 Weekly Ling Report: She hasn't chatted much this week — might be worth checking in on her! 💕",
             )
             return
@@ -291,9 +334,14 @@ async def send_weekly_mood_report(bot: Bot) -> None:
             "2. Any patterns you noticed? "
             "3. What's one thing Yuke could do to make next week even better for her?"
         )
-        report = await generate_companion_response(YUKE_CHAT_ID, prompt, save_to_history=False)
+        report = await generate_companion_response(
+            chat_id=OWNER_USER_ID,
+            user_message=prompt,
+            save_to_history=False,
+            user_id=OWNER_USER_ID,
+        )
         await bot.send_message(
-            chat_id=YUKE_CHAT_ID,
+            chat_id=OWNER_USER_ID,
             text=f"📊 <b>Ling's Weekly Mood Report</b>\n\n{escape(report)}",
             parse_mode="HTML",
         )
@@ -307,103 +355,136 @@ async def send_weekly_mood_report(bot: Bot) -> None:
 # ──────────────────────────────────────────────
 @authorized_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /start command."""
-    chat_id = update.effective_chat.id
-    if chat_id == YUKE_CHAT_ID:
+    """Handle /start command with role-specific views."""
+    user = update.effective_user
+    role = get_user_role(user.id)
+
+    if role == "owner":
         welcome = (
             "Hey Yuke! 👑\n\n"
             "Bot is live and private for you and Lingling.\n\n"
-            "• Ling's Chat ID: 1249877933\n"
+            "• Role: Owner (Yuke)\n"
+            f"• Ling's User ID: {GIRLFRIEND_USER_ID}\n"
             "• Morning message: 7:00 AM 🌅\n"
             "• Night message: 11:30 PM 🌙\n\n"
-            "Everything is running smoothly!"
+            "Owner Commands:\n"
+            "/report — Status & mood report on Ling 📊\n"
+            "/miss — Send 'I miss you' to Ling 💕\n"
+            "/memory — Revisit a special memory 📖\n"
+            "/website — View anniversary website 🌐\n"
+            "/clear — Fresh conversation start 🔄\n"
+            "/myid — Check your Telegram ID 🆔\n"
+            "/help — Show all commands"
         )
     else:
         welcome = (
             "hey!! 👋\n\n"
             "i'm Miu — Yuke introduced me to you lol\n"
             "basically here to keep you company when he's busy 😊\n\n"
-            "we can talk about literally anything\n\n"
+            "Commands:\n"
+            "/callyuke — Tell Yuke you want a call 📞\n"
+            "/miss — Send 'I miss you' to Yuke 💕\n"
+            "/yuke — Hear something sweet about Yuke ❤️\n"
+            "/cheer — Need a pick-me-up ✨\n"
+            "/pdf — Save notes as PDF 📄\n"
+            "/website — View our anniversary website 🌐\n"
+            "/clear — Fresh start 🔄\n"
+            "/myid — Check your Telegram ID 🆔\n\n"
+            "we can talk about literally anything\n"
             "how are you doing rn?"
         )
-    await update.message.reply_text(welcome)
+    await update.effective_message.reply_text(welcome)
 
 
 @authorized_only
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /help command."""
-    help_text = (
-        "hey here's what you can do:\n\n"
-        "/miss — send 'i miss u' to the other person 💕\n"
-        "/callyuke — tell Yuke you want a call 📞\n"
-        "/website — open our 1-Year Anniversary website 🌐\n"
-        "/pdf — export notes or math solution as a PDF 📄\n"
-        "/report — get an update on how Ling is doing (for Yuke) 📊\n"
-        "/yuke — hear something sweet about Yuke\n"
-        "/cheer — need a pick-me-up?\n"
-        "/memory — revisit a special moment\n"
-        "/clear — fresh start for our chat\n"
-        "/help — show this\n\n"
-        "or just text me anything 😊"
-    )
-    await update.message.reply_text(help_text)
+    """Handle /help command with role-appropriate options."""
+    role = get_user_role(update.effective_user.id)
+    if role == "owner":
+        help_text = (
+            "👑 <b>Owner Commands (Yuke):</b>\n\n"
+            "/report — Get an update on how Ling is doing 📊\n"
+            "/miss — Send 'I miss you' to Ling 💕\n"
+            "/website — Open 1-Year Anniversary website 🌐\n"
+            "/pdf — Export notes or math solution as PDF 📄\n"
+            "/memory — Revisit a special relationship moment 📖\n"
+            "/clear — Fresh start for conversation 🔄\n"
+            "/myid — Show your Telegram User ID 🆔\n\n"
+            "Tip: Text 'tell Ling ...' to relay a message to her!"
+        )
+    else:
+        help_text = (
+            "🌸 <b>Ling's Commands:</b>\n\n"
+            "/miss — Send 'I miss you' to Yuke 💕\n"
+            "/callyuke — Tell Yuke you want a call 📞\n"
+            "/yuke — Hear something sweet about Yuke ❤️\n"
+            "/cheer — Need comforting or cheering up ✨\n"
+            "/pdf — Export notes or study guide as PDF 📄\n"
+            "/website — Open our 1-Year Anniversary website 🌐\n"
+            "/memory — Revisit a special memory 📖\n"
+            "/clear — Fresh start for our chat 🔄\n"
+            "/myid — Show your Telegram User ID 🆔\n\n"
+            "Tip: Text 'tell Yuke ...' to relay a message to him!"
+        )
+    await update.effective_message.reply_text(help_text, parse_mode="HTML")
 
 
 @authorized_only
 async def miss_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /miss — sends 'I miss you' to the other person."""
-    chat_id = update.effective_chat.id
+    """Handle /miss — sends 'I miss you' to the other partner based on role."""
+    role = get_user_role(update.effective_user.id)
 
-    if chat_id == YUKE_CHAT_ID:
+    if role == "owner":
         try:
             await context.bot.send_message(
-                chat_id=LING_CHAT_ID,
+                chat_id=GIRLFRIEND_USER_ID,
                 text="💌 Yuke misses you and wants to know what you're doing rn 🥺",
             )
-            await update.message.reply_text("sent to Ling! 💕 she'll see it soon")
+            await update.effective_message.reply_text("sent to Ling! 💕 she'll see it soon")
             logger.info("Yuke sent miss message to Ling")
         except Exception as e:
             logger.error(f"Failed to send miss to Ling: {e}")
-            await update.message.reply_text("oops something went wrong 😅")
+            await update.effective_message.reply_text("oops something went wrong 😅")
 
-    elif chat_id == LING_CHAT_ID:
+    elif role == "girlfriend":
         try:
             await context.bot.send_message(
-                chat_id=YUKE_CHAT_ID,
+                chat_id=OWNER_USER_ID,
                 text="💌 Ling misses you and wants to know what you're doing rn 🥺",
             )
-            await update.message.reply_text("sent to Yuke 💕 he'll see it!")
+            await update.effective_message.reply_text("sent to Yuke 💕 he'll see it!")
             logger.info("Ling sent miss message to Yuke")
         except Exception as e:
             logger.error(f"Failed to send miss to Yuke: {e}")
-            await update.message.reply_text("omg something went wrong, try again 😅")
+            await update.effective_message.reply_text("omg something went wrong, try again 😅")
     else:
-        await update.message.reply_text("this feature is only for Yuke and Ling 💕")
+        await update.effective_message.reply_text("Sorry, this is a private bot. ❤️")
 
 
 @authorized_only
 async def call_yuke_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /callyuke — notify Yuke that Ling wants to call."""
-    if update.effective_chat.id != LING_CHAT_ID:
-        await update.message.reply_text("this one is for Ling 💕")
+    """Handle /callyuke — notify Yuke that Ling wants to call (Girlfriend only)."""
+    role = get_user_role(update.effective_user.id)
+    if role != "girlfriend":
+        await update.effective_message.reply_text("This command is only for Ling 💕")
         return
 
     try:
         await context.bot.send_message(
-            chat_id=YUKE_CHAT_ID,
+            chat_id=OWNER_USER_ID,
             text="📞 Ling wants to call you rn 💕",
         )
-        await update.message.reply_text("sent to Yuke 💕 hopefully he calls you soon")
+        await update.effective_message.reply_text("sent to Yuke 💕 hopefully he calls you soon")
         logger.info("Ling requested a call from Yuke")
     except Exception as e:
         logger.error(f"Failed to send call request to Yuke: {e}")
-        await update.message.reply_text("oops, couldn't send it to Yuke 😅 try again?")
+        await update.effective_message.reply_text("oops, couldn't send it to Yuke 😅 try again?")
 
 
 @authorized_only
 async def yuke_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /yuke command — remind Ling of Yuke's feelings."""
-    await update.message.chat.send_action("typing")
+    await update.effective_message.chat.send_action("typing")
     directive = (
         "Give Lingling a heartfelt, sweet reminder of how much Yuke loves and treasures her, "
         "mentioning his dream to make her happy, travel together, and build a future together."
@@ -413,14 +494,15 @@ async def yuke_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         user_message="Tell me something sweet about Yuke",
         system_directive=directive,
         save_to_history=True,
+        user_id=update.effective_user.id,
     )
-    await update.message.reply_text(response)
+    await update.effective_message.reply_text(response)
 
 
 @authorized_only
 async def cheer_me_up(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /cheer command — comforting and cheering up."""
-    await update.message.chat.send_action("typing")
+    await update.effective_message.chat.send_action("typing")
     directive = (
         "Lingling is feeling a bit tired, stressed, or lonely right now. "
         "Give her warm, comforting, encouraging words. Remind her she's doing great, "
@@ -431,14 +513,15 @@ async def cheer_me_up(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         user_message="I need a cheer up",
         system_directive=directive,
         save_to_history=True,
+        user_id=update.effective_user.id,
     )
-    await update.message.reply_text(response)
+    await update.effective_message.reply_text(response)
 
 
 @authorized_only
 async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /memory command — share special memories."""
-    await update.message.chat.send_action("typing")
+    await update.effective_message.chat.send_action("typing")
     directive = (
         "Share a sweet, nostalgic reflection on Yuke and Ling's story — like their first date "
         "walking at RUPP and having lunch, saying I love you at the same time, or long-distance calls."
@@ -448,20 +531,18 @@ async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         user_message="Tell me one of our special memories",
         system_directive=directive,
         save_to_history=True,
+        user_id=update.effective_user.id,
     )
-    await update.message.reply_text(response)
+    await update.effective_message.reply_text(response)
 
 
 @authorized_only
 async def clear_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    Handle /clear command.
-    FIX: Persists the clear timestamp to database so DB history is not reloaded on next message.
-    """
+    """Handle /clear command. Clears RAM and records persistent clear point in database."""
     chat_id = update.effective_chat.id
     chat_histories[chat_id].clear()
     db_clear_user_history(chat_id)
-    await update.message.reply_text("ok fresh start ✨ (don't worry, i still remember everything in my heart 💕)")
+    await update.effective_message.reply_text("ok fresh start ✨ (don't worry, i still remember everything in my heart 💕)")
 
 
 @authorized_only
@@ -477,10 +558,10 @@ async def pdf_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             break
 
     if not last_response:
-        await update.message.reply_text("nothing to save yet! chat with me first then use /pdf 😊")
+        await update.effective_message.reply_text("nothing to save yet! chat with me first then use /pdf 😊")
         return
 
-    await update.message.chat.send_action("upload_document")
+    await update.effective_message.chat.send_action("upload_document")
     try:
         await create_and_send_pdf(
             bot=context.bot,
@@ -491,24 +572,21 @@ async def pdf_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
     except Exception as e:
         logger.error(f"PDF command failed: {e}")
-        await update.message.reply_text("oops couldn't make the pdf 😅 try again?")
+        await update.effective_message.reply_text("oops couldn't make the pdf 😅 try again?")
 
 
 @authorized_only
 async def ling_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    /report or /ling — Yuke gets an update on how Ling is feeling.
-    FIX: Uses get_chat_history(LING_CHAT_ID) so restart does not report empty history when DB has messages.
-    """
-    chat_id = update.effective_chat.id
-    if chat_id != YUKE_CHAT_ID:
-        await update.message.reply_text("This report is only for Yuke 💕")
+    """/report or /ling — Yuke gets an update on how Ling is feeling (Owner-only)."""
+    role = get_user_role(update.effective_user.id)
+    if role != "owner":
+        await update.effective_message.reply_text("This report is only for Yuke 💕")
         return
 
-    await update.message.chat.send_action("typing")
-    ling_history = get_chat_history(LING_CHAT_ID)
+    await update.effective_message.chat.send_action("typing")
+    ling_history = get_chat_history(GIRLFRIEND_USER_ID)
     if not ling_history:
-        await update.message.reply_text("Ling hasn't chatted with me yet recently bro! Everything seems quiet.")
+        await update.effective_message.reply_text("Ling hasn't chatted with me yet recently bro! Everything seems quiet.")
         return
 
     history_text = "\n".join([f"{t['role']}: {t['text']}" for t in ling_history[-8:]])
@@ -520,8 +598,13 @@ async def ling_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         "2. What she's been talking about\n"
         "3. Any tip or advice for Yuke on how to support her right now."
     )
-    report = await generate_companion_response(chat_id, prompt, save_to_history=False)
-    await update.message.reply_text(
+    report = await generate_companion_response(
+        chat_id=OWNER_USER_ID,
+        user_message=prompt,
+        save_to_history=False,
+        user_id=update.effective_user.id,
+    )
+    await update.effective_message.reply_text(
         f"📊 <b>Ling Status Report:</b>\n\n{escape(report)}",
         parse_mode="HTML",
     )
@@ -530,8 +613,8 @@ async def ling_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 @authorized_only
 async def website_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /website or /anniversary command — send link to the 1-Year Anniversary website."""
-    chat_id = update.effective_chat.id
-    if chat_id == LING_CHAT_ID:
+    role = get_user_role(update.effective_user.id)
+    if role == "girlfriend":
         text = (
             "✨ *Our 1-Year Anniversary Website* 💕\n\n"
             "Lyhour made something very special for you, Lingling! "
@@ -548,7 +631,7 @@ async def website_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             "🌐 https://hour3333.github.io/yukelingling.love/\n\n"
             "Happy 1-Year Anniversary! 365 days of you two together! ❤️"
         )
-    await update.message.reply_text(text, parse_mode="Markdown")
+    await update.effective_message.reply_text(text, parse_mode="Markdown")
 
 
 # ──────────────────────────────────────────────
@@ -556,22 +639,20 @@ async def website_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 # ──────────────────────────────────────────────
 @authorized_only
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    Handle incoming text conversation.
-    FIX: Safe guard against None text messages.
-    FIX: Correct DB-backed history lookup for Yuke's 'how is ling' queries.
-    """
+    """Handle incoming text conversation with verified user identity."""
     if not update.effective_message or not update.effective_message.text:
         return
 
-    user_message = update.effective_message.text
+    user_id = update.effective_user.id
+    role = get_user_role(user_id)
     chat_id = update.effective_chat.id
-    logger.info(f"Received message from {chat_id}: {user_message}")
+    user_message = update.effective_message.text
+    logger.info(f"Received message from user {user_id} (role={role}): {user_message}")
 
     msg_lower = user_message.lower().strip()
 
-    # ── RELAY FEATURE: Yuke → Ling ──
-    if chat_id == YUKE_CHAT_ID:
+    # ── RELAY FEATURE: Owner → Girlfriend ──
+    if role == "owner":
         relay_content = None
         for pattern in RELAY_TO_LING_PATTERNS:
             match = re.search(pattern, msg_lower, re.IGNORECASE)
@@ -580,17 +661,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 break
 
         if relay_content:
-            await update.message.chat.send_action("typing")
+            await update.effective_message.chat.send_action("typing")
             context.user_data["pending_relay"] = relay_content
             confirm_msg = (
                 f"wait, you want me to actually send this to Ling rn?\n\n"
                 f"➤ \"{relay_content}\"\n\n"
                 f"reply yes to confirm 👀"
             )
-            await update.message.reply_text(confirm_msg)
+            await update.effective_message.reply_text(confirm_msg)
             return
 
-        # Yuke confirming relay
+        # Owner confirming relay
         if msg_lower in ("yes", "yep", "yeah", "do it", "send", "send it", "yea", "ok", "okay") \
                 and context.user_data.get("pending_relay"):
             relay_content = context.user_data.pop("pending_relay")
@@ -601,34 +682,34 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     "Keep it short and sweet."
                 )
                 ling_msg = await generate_companion_response(
-                    chat_id=LING_CHAT_ID,
+                    chat_id=GIRLFRIEND_USER_ID,
                     user_message=relay_content,
                     system_directive=directive,
                     save_to_history=True,
+                    user_id=GIRLFRIEND_USER_ID,
                 )
-                await context.bot.send_message(chat_id=LING_CHAT_ID, text=ling_msg)
-                await update.message.reply_text("sent! 😄 let's see what she says lmao")
+                await context.bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=ling_msg)
+                await update.effective_message.reply_text("sent! 😄 let's see what she says lmao")
                 logger.info(f"Relayed Yuke's message to Ling: {relay_content}")
             except Exception as e:
                 logger.error(f"Failed to relay Yuke→Ling: {e}")
-                await update.message.reply_text("oops something went wrong, try again bro 😅")
+                await update.effective_message.reply_text("oops something went wrong, try again bro 😅")
             return
 
-        # Yuke cancelling relay
+        # Owner cancelling relay
         if msg_lower in ("no", "nah", "nope", "cancel", "don't", "dont") \
                 and context.user_data.get("pending_relay"):
             context.user_data.pop("pending_relay", None)
-            await update.message.reply_text("ok no worries, cancelled 👍")
+            await update.effective_message.reply_text("ok no worries, cancelled 👍")
             return
 
-        # Check if Yuke is asking how Ling is doing
+        # Check if Owner is asking how Ling is doing
         is_asking_ling = any(re.search(pat, msg_lower) for pat in HOW_IS_LING_PATTERNS)
         if is_asking_ling:
-            await update.message.chat.send_action("typing")
-            # FIX: Use get_chat_history so persistent DB messages are found even after reboot
-            ling_history = get_chat_history(LING_CHAT_ID)
+            await update.effective_message.chat.send_action("typing")
+            ling_history = get_chat_history(GIRLFRIEND_USER_ID)
             if not ling_history:
-                await update.message.reply_text("Ling hasn't chatted with me yet recently bro! Everything seems quiet on her end.")
+                await update.effective_message.reply_text("Ling hasn't chatted with me yet recently bro! Everything seems quiet on her end.")
                 return
             history_text = "\n".join([f"{t['role']}: {t['text']}" for t in ling_history[-8:]])
             prompt = (
@@ -639,12 +720,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 "2. What she's been talking about\n"
                 "3. Any tip or advice for Yuke on how to support her right now."
             )
-            report = await generate_companion_response(chat_id, prompt, save_to_history=False)
-            await update.message.reply_text(f"📊 {report}")
+            report = await generate_companion_response(
+                chat_id=chat_id,
+                user_message=prompt,
+                save_to_history=False,
+                user_id=user_id,
+            )
+            await update.effective_message.reply_text(f"📊 {report}")
             return
 
-    # ── RELAY FEATURE: Ling → Yuke ──
-    if chat_id == LING_CHAT_ID:
+    # ── RELAY FEATURE: Girlfriend → Owner ──
+    if role == "girlfriend":
         relay_content = None
         for pattern in RELAY_TO_YUKE_PATTERNS:
             match = re.search(pattern, msg_lower, re.IGNORECASE)
@@ -653,30 +739,35 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 break
 
         if relay_content:
-            await update.message.chat.send_action("typing")
+            await update.effective_message.chat.send_action("typing")
             try:
                 await context.bot.send_message(
-                    chat_id=YUKE_CHAT_ID,
+                    chat_id=OWNER_USER_ID,
                     text=f"💌 Ling says: \"{relay_content}\"",
                 )
-                await update.message.reply_text("sent to Yuke 💕 he'll see it soon!")
+                await update.effective_message.reply_text("sent to Yuke 💕 he'll see it soon!")
                 logger.info(f"Relayed Ling's message to Yuke: {relay_content}")
             except Exception as e:
                 logger.error(f"Failed to relay Ling→Yuke: {e}")
-                await update.message.reply_text("omg something went wrong, try again 😅")
+                await update.effective_message.reply_text("omg something went wrong, try again 😅")
             return
 
     # ── PDF REQUEST IN CHAT ──
     is_pdf_request = any(re.search(pat, msg_lower) for pat in PDF_PATTERNS)
     if is_pdf_request:
-        await update.message.chat.send_action("upload_document")
+        await update.effective_message.chat.send_action("upload_document")
         history = get_chat_history(chat_id)
 
         match_topic = re.search(r"(?:make|send|create|give)\s+(?:me\s+)?(?:a\s+)?pdf\s+(?:of|about|for)\s+(.+)", msg_lower)
         if match_topic and match_topic.group(1).strip() not in ("this", "it", "that", "the last message"):
             topic = match_topic.group(1).strip()
             prompt = f"Write comprehensive, well-structured, clear study notes/solution about: {topic}"
-            content = await generate_companion_response(chat_id, prompt, save_to_history=True)
+            content = await generate_companion_response(
+                chat_id=chat_id,
+                user_message=prompt,
+                save_to_history=True,
+                user_id=user_id,
+            )
             title = topic.title()
         else:
             last_response = None
@@ -685,7 +776,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     last_response = turn["text"]
                     break
             if not last_response:
-                await update.message.reply_text("nothing to make a pdf from yet! ask me something or solve a problem first 😊")
+                await update.effective_message.reply_text("nothing to make a pdf from yet! ask me something or solve a problem first 😊")
                 return
             content = last_response
             title = "Notes & Summary"
@@ -701,41 +792,47 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
         except Exception as e:
             logger.error(f"Error creating PDF: {e}")
-            await update.message.reply_text("oops couldn't generate the pdf 😅 try again?")
+            await update.effective_message.reply_text("oops couldn't generate the pdf 😅 try again?")
             return
 
     # ── Normal Conversation ──
-    await update.message.chat.send_action("typing")
-    response = await generate_companion_response(chat_id, user_message)
-    await update.message.reply_text(response)
+    await update.effective_message.chat.send_action("typing")
+    response = await generate_companion_response(
+        chat_id=chat_id,
+        user_message=user_message,
+        user_id=user_id,
+    )
+    await update.effective_message.reply_text(response)
 
     # ── Background Tasks: Facts Extraction & Mood Monitoring ──
-    asyncio.create_task(extract_and_save_facts(chat_id, user_message))
-    if chat_id == LING_CHAT_ID:
+    asyncio.create_task(extract_and_save_facts(chat_id, user_message, user_id=user_id))
+    if role == "girlfriend":
         asyncio.create_task(detect_and_report_ling_distress(context.bot, user_message))
         asyncio.create_task(extract_mood_from_message(chat_id, user_message))
 
 
 @authorized_only
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle photo messages — Gemini reads and reacts to the image naturally."""
+    """Handle photo messages with verified user identity."""
     if not update.effective_message or not update.effective_message.photo:
         return
 
+    user_id = update.effective_user.id
+    role = get_user_role(user_id)
     chat_id = update.effective_chat.id
     caption = update.effective_message.caption or ""
-    logger.info(f"Received photo from {chat_id}, caption: '{caption}'")
+    logger.info(f"Received photo from user {user_id} (role={role}), caption: '{caption}'")
 
-    await update.message.chat.send_action("typing")
+    await update.effective_message.chat.send_action("typing")
 
     try:
         photo = update.effective_message.photo[-1]
         tg_file = await context.bot.get_file(photo.file_id)
         image_bytes = await tg_file.download_as_bytearray()
 
-        if chat_id == LING_CHAT_ID:
+        if role == "girlfriend":
             speaker_info = "You are chatting with LINGLING (Ling) — Yuke's girlfriend, the princess. NEVER call her Yuke or bro."
-        elif chat_id == YUKE_CHAT_ID:
+        elif role == "owner":
             speaker_info = "You are chatting with YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. Call him Yuke or bro. NEVER call him Ling."
         else:
             speaker_info = "You are chatting with a guest / friend. Be friendly, polite, smart, and helpful."
@@ -780,29 +877,31 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         history.append({"role": "user", "text": history_note})
         history.append({"role": "model", "text": response_text})
 
-        await update.message.reply_text(response_text)
+        await update.effective_message.reply_text(response_text)
 
-        if chat_id == LING_CHAT_ID and caption:
+        if role == "girlfriend" and caption:
             asyncio.create_task(detect_and_report_ling_distress(context.bot, f"[Photo caption: {caption}]"))
 
     except Exception as e:
         logger.error(f"Error handling photo: {e}")
-        await update.message.reply_text("omg something went wrong with the photo 😅")
+        await update.effective_message.reply_text("omg something went wrong with the photo 😅")
 
 
 @authorized_only
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle incoming voice notes — listens with Gemini multimodal and replies warmly."""
+    """Handle incoming voice notes with verified user identity."""
     if not update.effective_message:
         return
 
+    user_id = update.effective_user.id
+    role = get_user_role(user_id)
     chat_id = update.effective_chat.id
     voice = update.effective_message.voice or update.effective_message.audio
     if not voice:
         return
 
-    logger.info(f"Received voice message from {chat_id}, duration: {getattr(voice, 'duration', 0)}s")
-    await update.message.chat.send_action("typing")
+    logger.info(f"Received voice message from user {user_id} (role={role}), duration: {getattr(voice, 'duration', 0)}s")
+    await update.effective_message.chat.send_action("typing")
 
     try:
         tg_file = await context.bot.get_file(voice.file_id)
@@ -810,9 +909,9 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         raw_mime = getattr(voice, "mime_type", "audio/ogg") or "audio/ogg"
         mime_type = raw_mime.split(";")[0].strip() if ";" in raw_mime else raw_mime
 
-        if chat_id == LING_CHAT_ID:
+        if role == "girlfriend":
             speaker_info = "You are chatting with LINGLING (Ling) — Yuke's girlfriend, the princess. NEVER call her Yuke or bro."
-        elif chat_id == YUKE_CHAT_ID:
+        elif role == "owner":
             speaker_info = "You are chatting with YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. Call him Yuke or bro. NEVER call him Ling."
         else:
             speaker_info = "You are chatting with a guest / friend. Be friendly, polite, smart, and helpful."
@@ -849,14 +948,14 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         history.append({"role": "user", "text": "[sent a voice message]"})
         history.append({"role": "model", "text": response_text})
 
-        await update.message.reply_text(response_text)
+        await update.effective_message.reply_text(response_text)
 
-        if chat_id == LING_CHAT_ID:
+        if role == "girlfriend":
             asyncio.create_task(detect_and_report_ling_distress(context.bot, f"[Voice message from Ling: {response_text}]"))
 
     except Exception as e:
         logger.error(f"Error handling voice message: {e}")
-        await update.message.reply_text("oops, couldn't process that voice note 😅")
+        await update.effective_message.reply_text("oops, couldn't process that voice note 😅")
 
 
 # ──────────────────────────────────────────────
@@ -895,14 +994,15 @@ def main() -> None:
         await application.bot.set_my_commands([
             ("start",       "Start chatting"),
             ("miss",        "Send 'I miss you' to the other person 💕"),
-            ("callyuke",    "Tell Yuke you want a call 📞"),
-            ("report",      "Get a mood report on Ling (for Yuke) 📊"),
+            ("callyuke",    "Tell Yuke you want a call 📞 (Ling only)"),
+            ("report",      "Get a mood report on Ling 📊 (Yuke only)"),
             ("pdf",         "Export notes or solution as PDF 📄"),
             ("yuke",        "Hear something sweet about Yuke"),
             ("cheer",       "Need a pick-me-up ✨"),
             ("memory",      "Revisit a special moment 📖"),
             ("website",     "Our 1-Year Anniversary Website 🌐"),
             ("clear",       "Fresh start 🔄"),
+            ("myid",        "Show your Telegram User ID 🆔"),
             ("help",        "Show help"),
         ])
 
@@ -1038,7 +1138,10 @@ def main() -> None:
         .build()
     )
 
-    # Register handlers
+    # Setup & Debugging command (accessible by anyone so IDs can be discovered)
+    app.add_handler(CommandHandler("myid", my_id_command))
+
+    # Register authenticated commands
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("miss", miss_command))

@@ -22,6 +22,8 @@ from config import (
     GEMINI_API_KEY,
     GEMINI_MODELS,
     SYSTEM_PROMPT,
+    OWNER_USER_ID,
+    GIRLFRIEND_USER_ID,
     LING_CHAT_ID,
     YUKE_CHAT_ID,
     MAX_HISTORY_MESSAGES,
@@ -29,6 +31,7 @@ from config import (
     FONT_DIR,
     FONT_FILE,
     FONT_URL,
+    get_user_role,
 )
 from database import (
     db_save_message,
@@ -122,20 +125,24 @@ async def generate_companion_response(
     user_message: str,
     system_directive: Optional[str] = None,
     save_to_history: bool = True,
+    user_id: Optional[int] = None,
 ) -> str:
     """
     Generate an intelligent companion response using conversation history and learned memories.
-    Fixes empty message pollution by only saving non-empty user text to history.
+    Identifies speaker role strictly using Telegram user_id.
     """
     history = get_chat_history(chat_id)
 
-    # Explicit identity assignment so Miu never confuses Yuke and Lingling
-    if chat_id == LING_CHAT_ID:
+    # Explicit role-based identity assignment so Miu never confuses Yuke and Lingling
+    target_user_id = user_id if user_id is not None else chat_id
+    role = get_user_role(target_user_id)
+
+    if role == "girlfriend":
         speaker_info = (
             "⚠️ IMPORTANT: You are talking to LINGLING (Ling) — Yuke's girlfriend. "
             "She is the princess. Call her Ling or Lingling. NEVER call her Yuke or bro."
         )
-    elif chat_id == YUKE_CHAT_ID:
+    elif role == "owner":
         speaker_info = (
             "⚠️ IMPORTANT: You are talking to YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. "
             "Call him Yuke or bro. NEVER call him Ling or Lingling. He is the admin, not the princess."
@@ -260,7 +267,7 @@ async def detect_and_report_ling_distress(bot: Bot, ling_message: str) -> None:
                 f"💡 She seems stressed or upset. Might be a great time to call or comfort her 💕"
             )
             await bot.send_message(
-                chat_id=YUKE_CHAT_ID,
+                chat_id=OWNER_USER_ID,
                 text=alert_msg,
                 parse_mode="HTML",
             )
@@ -269,7 +276,7 @@ async def detect_and_report_ling_distress(bot: Bot, ling_message: str) -> None:
         logger.error(f"Error in detect_and_report_ling_distress: {e}")
 
 
-async def extract_and_save_facts(chat_id: int, user_message: str) -> None:
+async def extract_and_save_facts(chat_id: int, user_message: str, user_id: Optional[int] = None) -> None:
     """Background task to extract and remember new personal facts/preferences from conversations."""
     cleaned = user_message.strip().lower()
     if len(cleaned) < 8 or cleaned in (
@@ -277,7 +284,14 @@ async def extract_and_save_facts(chat_id: int, user_message: str) -> None:
     ):
         return
 
-    speaker = "Ling" if chat_id == LING_CHAT_ID else "Yuke"
+    target_user_id = user_id if user_id is not None else chat_id
+    role = get_user_role(target_user_id)
+    if role == "girlfriend":
+        speaker = "Ling"
+    elif role == "owner":
+        speaker = "Yuke"
+    else:
+        return
     eval_prompt = (
         f"You are a personal memory extractor for {speaker}.\n"
         f"Analyze this message sent by {speaker}: \"{user_message}\"\n\n"

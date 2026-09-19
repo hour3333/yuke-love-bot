@@ -36,10 +36,31 @@ GEMINI_MODELS = tuple(dict.fromkeys((
 
 # ──────────────────────────────────────────────
 # User & Authorization Configuration
+# Explicit Telegram user_ids loaded from environment with safe fallbacks
 # ──────────────────────────────────────────────
-LING_CHAT_ID = 1249877933  # Lingling (Ling)
-YUKE_CHAT_ID = 5350669125  # Yuke (Choun Lyhour)
-AUTHORIZED_CHAT_IDS = frozenset({LING_CHAT_ID, YUKE_CHAT_ID})
+OWNER_USER_ID = int(os.getenv("OWNER_USER_ID", os.getenv("YUKE_CHAT_ID", "5350669125")))
+GIRLFRIEND_USER_ID = int(os.getenv("GIRLFRIEND_USER_ID", os.getenv("LING_CHAT_ID", "1249877933")))
+
+# Backward-compatibility aliases
+YUKE_CHAT_ID = OWNER_USER_ID
+LING_CHAT_ID = GIRLFRIEND_USER_ID
+
+AUTHORIZED_USER_IDS = frozenset({OWNER_USER_ID, GIRLFRIEND_USER_ID})
+AUTHORIZED_CHAT_IDS = AUTHORIZED_USER_IDS
+
+
+def get_user_role(user_id: int | None) -> str:
+    """
+    Determine user role strictly from Telegram user_id.
+    Returns: 'owner', 'girlfriend', or 'unknown'
+    """
+    if user_id is None:
+        return "unknown"
+    if user_id == OWNER_USER_ID:
+        return "owner"
+    elif user_id == GIRLFRIEND_USER_ID:
+        return "girlfriend"
+    return "unknown"
 
 # Timezone — Cambodia (UTC+7)
 TIMEZONE = pytz.timezone("Asia/Phnom_Penh")
