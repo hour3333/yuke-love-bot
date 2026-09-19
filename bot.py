@@ -65,9 +65,15 @@ AUTHORIZED_CHAT_IDS = frozenset({LING_CHAT_ID, YUKE_CHAT_ID})
 
 
 def authorized_only(handler):
-    """Allow all users since the bot is public, while preserving decorator interface."""
+    """Prevent unknown Telegram users from using this private companion bot."""
     @wraps(handler)
     async def wrapped(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat = update.effective_chat
+        if chat is None or chat.id not in AUTHORIZED_CHAT_IDS:
+            message = update.effective_message
+            if message is not None:
+                await message.reply_text("sorry, this bot is private 💕")
+            return
         await handler(update, context)
 
     return wrapped
@@ -1023,13 +1029,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if chat_id == YUKE_CHAT_ID:
         welcome = (
             "Hey Yuke! 👑\n\n"
-            "Bot is live and public!\n\n"
+            "Bot is live and private for you and Lingling.\n\n"
             "• Ling's Chat ID: 1249877933\n"
             "• Morning message: 7:00 AM 🌅\n"
             "• Night message: 11:30 PM 🌙\n\n"
             "Everything is running smoothly!"
         )
-    elif chat_id == LING_CHAT_ID:
+    else:
         welcome = (
             "hey!! 👋\n\n"
             "i'm Miu — Yuke introduced me to you lol\n"
@@ -1037,48 +1043,26 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "we can talk about literally anything\n\n"
             "how are you doing rn?"
         )
-    else:
-        welcome = (
-            "Hey there! 👋 Welcome!\n\n"
-            "I'm Miu — an intelligent, friendly AI companion created by Yuke ✨\n\n"
-            "You can talk to me about anything, ask questions, get help with math or study notes, "
-            "send photos, or check out Yuke & Ling's 1-Year Anniversary website with /website! 😊\n\n"
-            "How can I help you today?"
-        )
     await update.message.reply_text(welcome)
 
 
 @authorized_only
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /help command."""
-    chat_id = update.effective_chat.id
-    if chat_id in (LING_CHAT_ID, YUKE_CHAT_ID):
-        help_text = (
-            "hey here's what you can do:\n\n"
-            "/miss — send 'i miss u' to the other person 💕\n"
-            "/callyuke — tell Yuke you want a call 📞\n"
-            "/website — open our 1-Year Anniversary website 🌐\n"
-            "/pdf — export notes or math solution as a PDF 📄\n"
-            "/report — get an update on how Ling is doing (for Yuke) 📊\n"
-            "/yuke — hear something sweet about Yuke\n"
-            "/cheer — need a pick-me-up?\n"
-            "/memory — revisit a special moment\n"
-            "/clear — fresh start for our chat\n"
-            "/help — show this\n\n"
-            "or just text me anything 😊"
-        )
-    else:
-        help_text = (
-            "Here's what I can do! ✨\n\n"
-            "• Chat naturally with you about anything (English, Khmer, or mixed)\n"
-            "• /pdf — export my last answer or study notes as a PDF 📄\n"
-            "• /website — check out Yuke & Ling's 1-Year Anniversary website 🌐\n"
-            "• /cheer — get some encouragement and positive energy ✨\n"
-            "• /clear — reset our conversation memory\n"
-            "• Send photos — I can analyze, explain, or solve math problems in photos\n"
-            "• Send voice notes — I can listen and reply\n"
-            "• /help — show this menu"
-        )
+    help_text = (
+        "hey here's what you can do:\n\n"
+        "/miss — send 'i miss u' to the other person 💕\n"
+        "/callyuke — tell Yuke you want a call 📞\n"
+        "/website — open our 1-Year Anniversary website 🌐\n"
+        "/pdf — export notes or math solution as a PDF 📄\n"
+        "/report — get an update on how Ling is doing (for Yuke) 📊\n"
+        "/yuke — hear something sweet about Yuke\n"
+        "/cheer — need a pick-me-up?\n"
+        "/memory — revisit a special moment\n"
+        "/clear — fresh start for our chat\n"
+        "/help — show this\n\n"
+        "or just text me anything 😊"
+    )
     await update.message.reply_text(help_text)
 
 
