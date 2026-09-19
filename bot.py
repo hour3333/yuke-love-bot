@@ -65,15 +65,9 @@ AUTHORIZED_CHAT_IDS = frozenset({LING_CHAT_ID, YUKE_CHAT_ID})
 
 
 def authorized_only(handler):
-    """Prevent unknown Telegram users from using this private companion bot."""
+    """Allow all users since the bot is public, while preserving decorator interface."""
     @wraps(handler)
     async def wrapped(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        chat = update.effective_chat
-        if chat is None or chat.id not in AUTHORIZED_CHAT_IDS:
-            message = update.effective_message
-            if message is not None:
-                await message.reply_text("sorry, this bot is private 💕")
-            return
         await handler(update, context)
 
     return wrapped
@@ -374,6 +368,12 @@ HOW TO RESPOND IN DIFFERENT MOMENTS:
 WHEN YUKE TEXTS (chat ID 5350669125):
 - Address him as Yuke or bro.
 - Help him think of sweet things for Ling, test features, or just have a chill conversation.
+
+WHEN GUESTS OR OTHER USERS TEXT:
+- Address them warmly as a friend. You are Miu, an intelligent and friendly AI companion created by Yuke.
+- Help them with any question, chat, study topic, or math problem they ask about.
+- If they ask about Yuke and Ling, you can proudly and warmly tell them about Yuke and Lingling's love story.
+- Keep your tone bright, witty, polite, and helpful.
 
 MATH & STUDY HELP (IMPORTANT):
 - If she sends a math problem — in text or a photo — solve it properly, step by step.
@@ -708,7 +708,11 @@ async def generate_companion_response(
             "Call him Yuke or bro. NEVER call him Ling or Lingling. He is the admin, not the princess."
         )
     else:
-        speaker_info = "You are chatting with an unknown user."
+        speaker_info = (
+            "You are chatting with a guest / friend. Be friendly, polite, smart, and helpful. "
+            "If they ask, you are Miu, an intelligent AI companion created by Yuke. "
+            "Help them with anything they ask, and keep your tone warm, natural, and respectful."
+        )
 
     # Load learned facts about this user and inject into prompt
     learned_facts = db_get_facts(chat_id, limit=20)
@@ -1019,13 +1023,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if chat_id == YUKE_CHAT_ID:
         welcome = (
             "Hey Yuke! 👑\n\n"
-            "Bot is live for Lingling.\n\n"
+            "Bot is live and public!\n\n"
             "• Ling's Chat ID: 1249877933\n"
             "• Morning message: 7:00 AM 🌅\n"
             "• Night message: 11:30 PM 🌙\n\n"
-            "Test anything you need!"
+            "Everything is running smoothly!"
         )
-    else:
+    elif chat_id == LING_CHAT_ID:
         welcome = (
             "hey!! 👋\n\n"
             "i'm Miu — Yuke introduced me to you lol\n"
@@ -1033,25 +1037,48 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "we can talk about literally anything\n\n"
             "how are you doing rn?"
         )
+    else:
+        welcome = (
+            "Hey there! 👋 Welcome!\n\n"
+            "I'm Miu — an intelligent, friendly AI companion created by Yuke ✨\n\n"
+            "You can talk to me about anything, ask questions, get help with math or study notes, "
+            "send photos, or check out Yuke & Ling's 1-Year Anniversary website with /website! 😊\n\n"
+            "How can I help you today?"
+        )
     await update.message.reply_text(welcome)
 
 
 @authorized_only
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /help command."""
-    help_text = (
-        "hey here's what you can do:\n\n"
-        "/miss — send 'i miss u' to the other person 💕\n"
-        "/callyuke — tell Yuke you want a call 📞\n"
-        "/pdf — export notes or math solution as a PDF 📄\n"
-        "/report — get an update on how Ling is doing (for Yuke) 📊\n"
-        "/yuke — hear something sweet about Yuke\n"
-        "/cheer — need a pick-me-up?\n"
-        "/memory — revisit a special moment\n"
-        "/clear — fresh start for our chat\n"
-        "/help — show this\n\n"
-        "or just text me anything 😊"
-    )
+    chat_id = update.effective_chat.id
+    if chat_id in (LING_CHAT_ID, YUKE_CHAT_ID):
+        help_text = (
+            "hey here's what you can do:\n\n"
+            "/miss — send 'i miss u' to the other person 💕\n"
+            "/callyuke — tell Yuke you want a call 📞\n"
+            "/website — open our 1-Year Anniversary website 🌐\n"
+            "/pdf — export notes or math solution as a PDF 📄\n"
+            "/report — get an update on how Ling is doing (for Yuke) 📊\n"
+            "/yuke — hear something sweet about Yuke\n"
+            "/cheer — need a pick-me-up?\n"
+            "/memory — revisit a special moment\n"
+            "/clear — fresh start for our chat\n"
+            "/help — show this\n\n"
+            "or just text me anything 😊"
+        )
+    else:
+        help_text = (
+            "Here's what I can do! ✨\n\n"
+            "• Chat naturally with you about anything (English, Khmer, or mixed)\n"
+            "• /pdf — export my last answer or study notes as a PDF 📄\n"
+            "• /website — check out Yuke & Ling's 1-Year Anniversary website 🌐\n"
+            "• /cheer — get some encouragement and positive energy ✨\n"
+            "• /clear — reset our conversation memory\n"
+            "• Send photos — I can analyze, explain, or solve math problems in photos\n"
+            "• Send voice notes — I can listen and reply\n"
+            "• /help — show this menu"
+        )
     await update.message.reply_text(help_text)
 
 
@@ -1444,7 +1471,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         elif chat_id == YUKE_CHAT_ID:
             speaker_info = "You are chatting with YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. Call him Yuke or bro. NEVER call him Ling."
         else:
-            speaker_info = "You are chatting with a user."
+            speaker_info = "You are chatting with a guest / friend. Be friendly, polite, smart, and helpful."
 
         # Build prompt
         if caption:
@@ -1525,7 +1552,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         elif chat_id == YUKE_CHAT_ID:
             speaker_info = "You are chatting with YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. Call him Yuke or bro. NEVER call him Ling."
         else:
-            speaker_info = "You are chatting with a user."
+            speaker_info = "You are chatting with a guest / friend. Be friendly, polite, smart, and helpful."
 
         prompt_text = (
             f"[{speaker_info}]\n"
