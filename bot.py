@@ -10,6 +10,7 @@ Enforces strict user identity based on Telegram user_id.
 
 import os
 import re
+import time
 import asyncio
 import logging
 from datetime import date
@@ -70,6 +71,8 @@ from ai_service import (
     analyze_and_store_ling_memory,
     is_query_about_ling,
     answer_yuke_query_about_ling,
+    _user_last_msg_time,
+    _RATE_LIMIT_WINDOW,
 )
 
 # ──────────────────────────────────────────────
@@ -837,11 +840,19 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await update.effective_message.reply_text(response)
 
     # ── Background Tasks: Facts Extraction, Mood Monitoring & Memory Analysis ──
-    asyncio.create_task(extract_and_save_facts(chat_id, user_message, user_id=user_id))
-    if role in ("lingling", "girlfriend"):
-        asyncio.create_task(detect_and_report_ling_distress(context.bot, user_message))
-        asyncio.create_task(extract_mood_from_message(chat_id, user_message))
-        asyncio.create_task(analyze_and_store_ling_memory(user_message, user_id))
+    # Rate-limited: if user sent messages < 0.5 s apart, skip background tasks for that burst
+    # to prevent task fan-out on rapid-fire messages.
+    _now = time.monotonic()
+    _last = _user_last_msg_time.get(user_id, 0.0)
+    _user_last_msg_time[user_id] = _now
+    _is_burst = (_now - _last) < _RATE_LIMIT_WINDOW
+
+    if not _is_burst:
+        asyncio.create_task(extract_and_save_facts(chat_id, user_message, user_id=user_id))
+        if role in ("lingling", "girlfriend"):
+            asyncio.create_task(detect_and_report_ling_distress(context.bot, user_message))
+            asyncio.create_task(extract_mood_from_message(chat_id, user_message))
+            asyncio.create_task(analyze_and_store_ling_memory(user_message, user_id))
 
 
 @authorized_only

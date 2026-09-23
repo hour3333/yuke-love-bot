@@ -69,6 +69,10 @@ if GEMINI_API_KEY:
 chat_histories: Dict[int, List[Dict[str, str]]] = defaultdict(list)
 last_distress_alert_time: float = 0.0
 
+# Per-user rate limiter: suppress background-task fan-out on rapid-fire messages (< 0.5 s apart)
+_user_last_msg_time: Dict[int, float] = {}
+_RATE_LIMIT_WINDOW: float = 0.5  # seconds
+
 
 def get_chat_history(chat_id: int) -> List[Dict[str, str]]:
     """Retrieve rolling chat history, preloading from DB if RAM history is empty."""
@@ -105,7 +109,16 @@ async def generate_gemini_response(
     system_instruction: str = SYSTEM_PROMPT,
     max_output_tokens: int = 250,
 ) -> str:
-    """Generate response through Gemini with model fallbacks without blocking the event loop."""
+    """
+    Generate response through Gemini with model fallbacks without blocking the event loop.
+
+    Optimized fallback strategy:
+    - On 404 / model-not-found errors: immediately move to the next model
+      (no point retrying thinking=False for a model that doesn't exist).
+    - On other errors (rate-limit, timeout, server error): try thinking=False
+      for the same model before moving on.
+    - Logs wall time for each successful call.
+    """
     if not gemini_client:
         raise RuntimeError("GEMINI_API_KEY not configured or client failed to initialize.")
 
@@ -113,6 +126,7 @@ async def generate_gemini_response(
     for model_name in GEMINI_MODELS:
         for use_thinking in (True, False):
             try:
+                _t0 = time.monotonic()
                 response = await asyncio.to_thread(
                     gemini_client.models.generate_content,
                     model=model_name,
@@ -125,13 +139,21 @@ async def generate_gemini_response(
                     ),
                 )
                 if response and response.text:
+                    _elapsed = time.monotonic() - _t0
+                    logger.info(f"⏱ Gemini {model_name} (thinking={use_thinking}) responded in {_elapsed:.2f}s")
                     return response.text.strip()
             except Exception as e:
                 last_error = e
+                err_str = str(e).lower()
+                is_model_not_found = "404" in err_str or "not found" in err_str or "does not exist" in err_str
                 logger.warning(f"Gemini {model_name} (thinking={use_thinking}) attempt failed: {e}")
+                if is_model_not_found:
+                    # Model unavailable — skip thinking=False retry, go to next model
+                    break
                 await asyncio.sleep(0.05)
 
     raise RuntimeError(f"All Gemini models failed: {last_error}")
+
 
 
 def validate_and_sanitize_response(reply: str, role: str) -> str:
@@ -139,7 +161,6 @@ def validate_and_sanitize_response(reply: str, role: str) -> str:
     Response validation & sanitization guard:
     Ensures the bot never confuses Yuke and Lingling in the final text.
     """
-    import re
     if not reply:
         return reply
 
@@ -181,6 +202,7 @@ async def generate_companion_response(
     Generate an intelligent companion response using conversation history and learned memories.
     Identifies speaker role strictly using Telegram user_id and dynamically selects system prompt.
     """
+    _t_start = time.monotonic()
     target_user_id = user_id if user_id is not None else chat_id
     role = get_user_role(target_user_id)
     history = get_chat_history(target_user_id)
@@ -204,10 +226,15 @@ async def generate_companion_response(
             "⚠️ CURRENT SPEAKER: UNKNOWN user. Be polite, general, and do not disclose private details."
         )
 
-    # Load learned facts, recent memories, and daily summaries for deep conversational memory
-    learned_facts = db_get_facts(target_user_id, limit=15)
-    recent_memories = db_get_memories_for_user(target_user_id, limit=6)
-    recent_summaries = db_get_recent_summaries(target_user_id, limit=3)
+    # ── Load memory context: fetch facts, memories, summaries CONCURRENTLY ──
+    # Previously sequential (3 DB round-trips in series); now parallel via asyncio.gather.
+    _t_mem = time.monotonic()
+    (learned_facts, recent_memories, recent_summaries) = await asyncio.gather(
+        asyncio.to_thread(db_get_facts, target_user_id, 15),
+        asyncio.to_thread(db_get_memories_for_user, target_user_id, 6),
+        asyncio.to_thread(db_get_recent_summaries, target_user_id, 3),
+    )
+    logger.debug(f"⏱ Memory context loaded in {time.monotonic() - _t_mem:.3f}s (parallel)")
 
     memory_sections = []
     if learned_facts:
@@ -279,6 +306,7 @@ async def generate_companion_response(
             if len(history) > MAX_HISTORY_MESSAGES:
                 history = history[-MAX_HISTORY_MESSAGES:]
                 chat_histories[target_user_id] = history
+        logger.info(f"⏱ generate_companion_response total: {time.monotonic() - _t_start:.2f}s")
         return bot_reply
     except Exception as e:
         logger.error(f"Failed to generate companion reply: {e}")

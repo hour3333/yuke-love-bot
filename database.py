@@ -3,23 +3,39 @@ Database module for Yuke's Love Bot.
 Provides persistent storage across PostgreSQL (cloud/production) and SQLite (local/offline).
 Manages users, conversation messages, structured memories, daily summaries,
 learned facts, mood logs, and memory clear markers.
+
+Performance notes:
+  - PostgreSQL: uses a ThreadedConnectionPool (2–5 connections) to avoid
+    a new TCP handshake on every query.
+  - SQLite: per-call connect with WAL journal mode for concurrent reads.
+  - `_USE_POSTGRES` is computed once at import time (constant for process lifetime).
+  - `db_record_user` is throttled to at most once per hour per user to avoid
+    a DB round-trip on every incoming message.
 """
 
 import os
 import time
 import sqlite3
 import logging
+import contextlib
 from collections import defaultdict
 from typing import List, Dict, Optional, Any
 
 import psycopg2
 import psycopg2.extras
+import psycopg2.pool
 
 from config import DATABASE_URL, SQLITE_DB_PATH, get_cambodia_date
 
 logger = logging.getLogger(__name__)
 
-# Fast in-memory caches (instant 0ms reads)
+# ── Compile-time backend flag (constant for process lifetime) ──────────────
+_USE_POSTGRES: bool = bool(DATABASE_URL and DATABASE_URL.strip())
+
+# ── PostgreSQL connection pool (lazy-initialised in init_db) ──────────────
+_pg_pool: Optional[psycopg2.pool.ThreadedConnectionPool] = None
+
+# ── Fast in-memory caches (instant 0ms reads) ─────────────────────────────
 _facts_cache: Dict[int, List[str]] = defaultdict(list)
 _cleared_at_cache: Dict[int, float] = {}
 _in_memory_messages: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
@@ -27,207 +43,292 @@ _in_memory_moods: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
 _in_memory_memories: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
 _in_memory_summaries: Dict[int, Dict[str, Dict[str, Any]]] = defaultdict(dict)
 
+# ── Per-user record throttle: skip DB upsert if seen within last 3600 s ───
+_user_last_seen: Dict[int, float] = {}
+_USER_RECORD_INTERVAL: float = 3600.0
 
+
+# ── Legacy helpers (kept for backward-compat with existing callers) ────────
 def is_postgres() -> bool:
-    """Return True if a valid PostgreSQL DATABASE_URL is configured."""
-    return bool(DATABASE_URL and DATABASE_URL.strip())
+    """Return True if PostgreSQL backend is active."""
+    return _USE_POSTGRES
 
 
-def get_db_conn():
-    """Get a database connection — PostgreSQL if DATABASE_URL is set, otherwise SQLite."""
-    if is_postgres():
-        return psycopg2.connect(DATABASE_URL, sslmode="require", connect_timeout=5)
-    
-    # SQLite connection with directory auto-creation
+def _get_sqlite_conn() -> sqlite3.Connection:
+    """Return a WAL-mode SQLite connection (per-call; SQLite handles concurrency via WAL)."""
     os.makedirs(os.path.dirname(SQLITE_DB_PATH), exist_ok=True)
     conn = sqlite3.connect(SQLITE_DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     return conn
+
+
+@contextlib.contextmanager
+def _db_connection():
+    """
+    Context manager that yields a DB connection.
+    - PostgreSQL: borrows from the pool, returns after use.
+    - SQLite: opens a fresh WAL-mode connection (pool not needed for embedded DB).
+    """
+    global _pg_pool
+    if _USE_POSTGRES:
+        if _pg_pool is None:
+            # Pool not yet created (rare: init_db() wasn't called yet)
+            conn = psycopg2.connect(DATABASE_URL, sslmode="require", connect_timeout=5)
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                raise
+            finally:
+                with contextlib.suppress(Exception):
+                    conn.close()
+        else:
+            conn = _pg_pool.getconn()
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                raise
+            finally:
+                _pg_pool.putconn(conn)
+    else:
+        conn = _get_sqlite_conn()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            with contextlib.suppress(Exception):
+                conn.rollback()
+            raise
+        finally:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def _run_sql(query: str, params: tuple = (), fetch: str = "none") -> Any:
     """
     Execute SQL query safely across either PostgreSQL or SQLite.
-    Automatically converts %s to ? for SQLite and handles commits.
+    Automatically converts %s placeholders to ? for SQLite.
+    Uses the connection pool (PG) or a WAL SQLite connection.
+    Logs a WARNING if query takes longer than 200 ms.
     """
-    conn = None
+    _t0 = time.monotonic()
+    actual_query = query if _USE_POSTGRES else query.replace("%s", "?")
     try:
-        conn = get_db_conn()
-        use_pg = is_postgres()
-        actual_query = query if use_pg else query.replace("%s", "?")
-        
-        cur = conn.cursor()
-        cur.execute(actual_query, params)
-        
-        result = None
-        if fetch == "all":
-            rows = cur.fetchall()
-            if use_pg:
-                result = [dict(r) if isinstance(r, dict) else r for r in rows]
-            else:
-                result = [dict(r) for r in rows]
-        elif fetch == "one":
-            row = cur.fetchone()
-            if row:
-                result = dict(row) if not use_pg else row
-        elif fetch == "rowcount":
-            result = cur.rowcount
-            
-        conn.commit()
-        cur.close()
-        return result
+        with _db_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(actual_query, params)
+
+            result = None
+            if fetch == "all":
+                rows = cur.fetchall()
+                if _USE_POSTGRES:
+                    result = [dict(r) if isinstance(r, dict) else r for r in rows]
+                else:
+                    result = [dict(r) for r in rows]
+            elif fetch == "one":
+                row = cur.fetchone()
+                if row:
+                    result = dict(row) if not _USE_POSTGRES else row
+            elif fetch == "rowcount":
+                result = cur.rowcount
+
+            cur.close()
+            _elapsed = time.monotonic() - _t0
+            if _elapsed > 0.2:
+                logger.warning(f"⚠️ Slow DB query ({_elapsed:.3f}s): {actual_query[:80].strip()}")
+            return result
     except Exception as e:
-        logger.error(f"Database error executing query: {e}")
-        if conn:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
+        logger.error(f"Database error ({time.monotonic() - _t0:.3f}s): {e}")
         return None
-    finally:
-        if conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
 
 
 def init_db() -> None:
-    """Initialize persistent database tables and run schema migrations."""
-    use_pg = is_postgres()
-    id_type = "SERIAL PRIMARY KEY" if use_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
-    real_type = "DOUBLE PRECISION" if use_pg else "REAL"
+    """Initialize persistent database tables, connection pool, and run schema migrations."""
+    global _pg_pool
+    id_type = "SERIAL PRIMARY KEY" if _USE_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    real_type = "DOUBLE PRECISION" if _USE_POSTGRES else "REAL"
+
+    # ── Create PostgreSQL connection pool ─────────────────────────────────
+    if _USE_POSTGRES and _pg_pool is None:
+        try:
+            _pg_pool = psycopg2.pool.ThreadedConnectionPool(
+                minconn=2,
+                maxconn=5,
+                dsn=DATABASE_URL,
+                sslmode="require",
+                connect_timeout=5,
+            )
+            logger.info("🔌 PostgreSQL connection pool created (2–5 connections)")
+        except Exception as pool_err:
+            logger.error(f"Failed to create PG connection pool: {pool_err}")
+            _pg_pool = None  # Fall through to fallback per-call connect in _db_connection()
 
     try:
-        conn = get_db_conn()
-        cur = conn.cursor()
+        with _db_connection() as conn:
+            cur = conn.cursor()
 
-        # 1. Users Table
-        cur.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id BIGINT PRIMARY KEY,
-                role TEXT NOT NULL,
-                display_name TEXT,
-                first_seen_at {real_type} NOT NULL,
-                last_seen_at {real_type} NOT NULL
-            );
-            """
-        )
+            # 1. Users Table
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id BIGINT PRIMARY KEY,
+                    role TEXT NOT NULL,
+                    display_name TEXT,
+                    first_seen_at {real_type} NOT NULL,
+                    last_seen_at {real_type} NOT NULL
+                );
+                """
+            )
 
-        # 2. Messages Table
-        cur.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS messages (
-                id {id_type},
-                chat_id BIGINT NOT NULL,
-                role TEXT NOT NULL,
-                text TEXT NOT NULL,
-                created_at {real_type} NOT NULL,
-                date_str TEXT DEFAULT '',
-                message_id BIGINT DEFAULT NULL
-            );
-            """
-        )
+            # 2. Messages Table
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS messages (
+                    id {id_type},
+                    chat_id BIGINT NOT NULL,
+                    role TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    created_at {real_type} NOT NULL,
+                    date_str TEXT DEFAULT '',
+                    message_id BIGINT DEFAULT NULL
+                );
+                """
+            )
 
-        # 3. Important Memories Table (for topics, questions, requests, plans, problems, details)
-        cur.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS important_memories (
-                id {id_type},
-                user_id BIGINT NOT NULL,
-                date_str TEXT NOT NULL,
-                memory_type TEXT NOT NULL,
-                content TEXT NOT NULL,
-                original_text TEXT NOT NULL,
-                created_at {real_type} NOT NULL
-            );
-            """
-        )
+            # 3. Important Memories Table (topics, questions, requests, plans, problems, details)
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS important_memories (
+                    id {id_type},
+                    user_id BIGINT NOT NULL,
+                    date_str TEXT NOT NULL,
+                    memory_type TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    original_text TEXT NOT NULL,
+                    created_at {real_type} NOT NULL
+                );
+                """
+            )
 
-        # 4. Conversation Summaries Table (daily compressed context)
-        cur.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS conversation_summaries (
-                id {id_type},
-                user_id BIGINT NOT NULL,
-                date_str TEXT NOT NULL,
-                summary TEXT NOT NULL,
-                topics TEXT DEFAULT '',
-                created_at {real_type} NOT NULL,
-                UNIQUE(user_id, date_str)
-            );
-            """
-        )
+            # 4. Conversation Summaries Table (daily compressed context)
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS conversation_summaries (
+                    id {id_type},
+                    user_id BIGINT NOT NULL,
+                    date_str TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    topics TEXT DEFAULT '',
+                    created_at {real_type} NOT NULL,
+                    UNIQUE(user_id, date_str)
+                );
+                """
+            )
 
-        # 5. Learned Facts Table (legacy compatibility)
-        cur.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS facts (
-                id {id_type},
-                chat_id BIGINT NOT NULL,
-                fact TEXT NOT NULL,
-                category TEXT DEFAULT 'general',
-                created_at {real_type} NOT NULL,
-                UNIQUE(chat_id, fact)
-            );
-            """
-        )
+            # 5. Learned Facts Table (legacy compatibility)
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS facts (
+                    id {id_type},
+                    chat_id BIGINT NOT NULL,
+                    fact TEXT NOT NULL,
+                    category TEXT DEFAULT 'general',
+                    created_at {real_type} NOT NULL,
+                    UNIQUE(chat_id, fact)
+                );
+                """
+            )
 
-        # 6. Mood Logs Table
-        cur.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS mood_logs (
-                id {id_type},
-                chat_id BIGINT NOT NULL,
-                mood_score INTEGER NOT NULL,
-                mood_label TEXT NOT NULL,
-                created_at {real_type} NOT NULL
-            );
-            """
-        )
+            # 6. Mood Logs Table
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS mood_logs (
+                    id {id_type},
+                    chat_id BIGINT NOT NULL,
+                    mood_score INTEGER NOT NULL,
+                    mood_label TEXT NOT NULL,
+                    created_at {real_type} NOT NULL
+                );
+                """
+            )
 
-        # 7. Clear Markers Table
-        cur.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS chat_clear_markers (
-                chat_id BIGINT PRIMARY KEY,
-                cleared_at {real_type} NOT NULL
-            );
-            """
-        )
+            # 7. Clear Markers Table
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS chat_clear_markers (
+                    chat_id BIGINT PRIMARY KEY,
+                    cleared_at {real_type} NOT NULL
+                );
+                """
+            )
 
-        # Backward compatibility schema migration for messages table
-        try:
-            if use_pg:
-                cur.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS date_str TEXT DEFAULT '';")
-                cur.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS message_id BIGINT DEFAULT NULL;")
-            else:
-                cur.execute("PRAGMA table_info(messages);")
-                columns = [row[1] for row in cur.fetchall()]
-                if "date_str" not in columns:
-                    cur.execute("ALTER TABLE messages ADD COLUMN date_str TEXT DEFAULT '';")
-                if "message_id" not in columns:
-                    cur.execute("ALTER TABLE messages ADD COLUMN message_id INTEGER DEFAULT NULL;")
-        except Exception as mig_err:
-            logger.debug(f"Schema migration notice: {mig_err}")
+            # ── Performance indexes (safe: CREATE INDEX IF NOT EXISTS) ────
+            index_stmts = [
+                # messages: most-read queries filter by chat_id + created_at or date_str
+                "CREATE INDEX IF NOT EXISTS idx_messages_chat_created ON messages (chat_id, created_at DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_messages_chat_date    ON messages (chat_id, date_str);",
+                # important_memories: filter by user_id and optionally memory_type
+                "CREATE INDEX IF NOT EXISTS idx_memories_user_type    ON important_memories (user_id, memory_type);",
+                # mood_logs: filter by chat_id + created_at range
+                "CREATE INDEX IF NOT EXISTS idx_mood_chat_created     ON mood_logs (chat_id, created_at DESC);",
+                # facts: filter by chat_id
+                "CREATE INDEX IF NOT EXISTS idx_facts_chat            ON facts (chat_id);",
+                # conversation_summaries: filter by user_id (date_str already in UNIQUE constraint)
+                "CREATE INDEX IF NOT EXISTS idx_summaries_user        ON conversation_summaries (user_id);",
+            ]
+            for stmt in index_stmts:
+                try:
+                    cur.execute(stmt)
+                except Exception as idx_err:
+                    logger.debug(f"Index creation notice: {idx_err}")
 
-        conn.commit()
-        cur.close()
-        conn.close()
-        
-        backend_name = "PostgreSQL cloud DB" if use_pg else f"local SQLite DB ({SQLITE_DB_PATH})"
+            # Backward compatibility schema migration for messages table
+            try:
+                if _USE_POSTGRES:
+                    cur.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS date_str TEXT DEFAULT '';")
+                    cur.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS message_id BIGINT DEFAULT NULL;")
+                else:
+                    cur.execute("PRAGMA table_info(messages);")
+                    columns = [row[1] for row in cur.fetchall()]
+                    if "date_str" not in columns:
+                        cur.execute("ALTER TABLE messages ADD COLUMN date_str TEXT DEFAULT '';")
+                    if "message_id" not in columns:
+                        cur.execute("ALTER TABLE messages ADD COLUMN message_id INTEGER DEFAULT NULL;")
+            except Exception as mig_err:
+                logger.debug(f"Schema migration notice: {mig_err}")
+
+            cur.close()
+
+        backend_name = "PostgreSQL cloud DB" if _USE_POSTGRES else f"local SQLite DB ({SQLITE_DB_PATH})"
         logger.info(f"Database initialized successfully with {backend_name} ✅")
     except Exception as e:
         logger.error(f"Failed to init database: {e}")
+
+
 
 
 # ──────────────────────────────────────────────
 # User Tracking
 # ──────────────────────────────────────────────
 def db_record_user(user_id: int, role: str, display_name: Optional[str] = None) -> None:
-    """Record or update user activity and role in the database."""
+    """
+    Record or update user activity and role in the database.
+    Throttled: at most one DB UPSERT per user per hour to avoid a round-trip
+    on every incoming message (identity does not change between messages).
+    """
     now = time.time()
+    last_seen = _user_last_seen.get(user_id, 0.0)
+    if now - last_seen < _USER_RECORD_INTERVAL:
+        return  # Skip — already recorded recently
+
+    _user_last_seen[user_id] = now
     query = """
         INSERT INTO users (user_id, role, display_name, first_seen_at, last_seen_at)
         VALUES (%s, %s, %s, %s, %s)
@@ -248,7 +349,7 @@ def db_get_user(user_id: int) -> Optional[Dict[str, Any]]:
     """
     row = _run_sql(query, (user_id,), fetch="one")
     if row:
-        if is_postgres():
+        if _USE_POSTGRES:
             return {
                 "user_id": row[0],
                 "role": row[1],
@@ -258,6 +359,7 @@ def db_get_user(user_id: int) -> Optional[Dict[str, Any]]:
             }
         return dict(row)
     return None
+
 
 
 # ──────────────────────────────────────────────
@@ -303,7 +405,7 @@ def db_load_recent_history(chat_id: int, limit: int = 16) -> List[Dict[str, str]
     """
     rows = _run_sql(query, (chat_id, cleared_at, limit), fetch="all")
     if rows is not None:
-        if is_postgres():
+        if _USE_POSTGRES:
             return [{"role": r[0], "text": r[1]} for r in reversed(rows)]
         return [{"role": r["role"], "text": r["text"]} for r in reversed(rows)]
 
@@ -324,7 +426,7 @@ def db_get_recent_messages_with_dates(user_id: int, limit: int = 30) -> List[Dic
     """
     rows = _run_sql(query, (user_id, cleared_at, limit), fetch="all")
     if rows is not None:
-        if is_postgres():
+        if _USE_POSTGRES:
             return [
                 {"id": r[0], "role": r[1], "text": r[2], "created_at": r[3], "date_str": r[4]}
                 for r in reversed(rows)
@@ -349,7 +451,7 @@ def db_search_messages_by_date(user_id: int, date_str: str, limit: int = 50) -> 
     """
     rows = _run_sql(query, (user_id, date_str, limit), fetch="all")
     if rows is not None:
-        if is_postgres():
+        if _USE_POSTGRES:
             return [
                 {"id": r[0], "role": r[1], "text": r[2], "created_at": r[3], "date_str": r[4]}
                 for r in rows
@@ -376,7 +478,7 @@ def db_search_messages_by_keyword(user_id: int, keyword: str, limit: int = 30) -
 
     rows = _run_sql(query, (user_id, kw_pattern, limit), fetch="all")
     if rows is not None:
-        if is_postgres():
+        if _USE_POSTGRES:
             return [
                 {"id": r[0], "role": r[1], "text": r[2], "created_at": r[3], "date_str": r[4]}
                 for r in reversed(rows)
@@ -457,7 +559,7 @@ def db_get_memories_for_user(
     """
     rows = _run_sql(query, tuple(params), fetch="all")
     if rows is not None:
-        if is_postgres():
+        if _USE_POSTGRES:
             return [
                 {
                     "id": r[0],
@@ -522,7 +624,7 @@ def db_get_recent_summaries(user_id: int, limit: int = 7) -> List[Dict[str, Any]
     """
     rows = _run_sql(query, (user_id, limit), fetch="all")
     if rows is not None:
-        if is_postgres():
+        if _USE_POSTGRES:
             return [
                 {
                     "id": r[0],
@@ -645,7 +747,7 @@ def db_get_mood_summary(chat_id: int, days: int = 7) -> List[Dict[str, Any]]:
     """
     rows = _run_sql(query, (chat_id, since), fetch="all")
     if rows is not None:
-        if is_postgres():
+        if _USE_POSTGRES:
             return [{"score": r[0], "label": r[1], "at": r[2]} for r in rows]
         return [{"score": r["mood_score"], "label": r["mood_label"], "at": r["created_at"]} for r in rows]
 

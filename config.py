@@ -4,6 +4,7 @@ Contains environment variables, constants, user IDs, and system prompts.
 """
 
 import os
+from datetime import datetime
 from pathlib import Path
 import pytz
 from dotenv import load_dotenv
@@ -70,14 +71,12 @@ TIMEZONE = pytz.timezone("Asia/Phnom_Penh")
 
 def get_cambodia_date(timestamp: float | None = None) -> str:
     """Return date string 'YYYY-MM-DD' in Cambodia timezone."""
-    from datetime import datetime
     dt = datetime.fromtimestamp(timestamp, TIMEZONE) if timestamp is not None else datetime.now(TIMEZONE)
     return dt.strftime("%Y-%m-%d")
 
 
 def format_cambodia_time(timestamp: float | None = None) -> str:
     """Return friendly timestamp string 'YYYY-MM-DD HH:MM' in Cambodia timezone."""
-    from datetime import datetime
     dt = datetime.fromtimestamp(timestamp, TIMEZONE) if timestamp is not None else datetime.now(TIMEZONE)
     return dt.strftime("%Y-%m-%d %I:%M %p")
 
