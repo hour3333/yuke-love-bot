@@ -228,12 +228,17 @@ async def generate_companion_response(
 
     # ── Load memory context: fetch facts, memories, summaries CONCURRENTLY ──
     # Previously sequential (3 DB round-trips in series); now parallel via asyncio.gather.
+    # Wrapped in try/except so a DB failure here never bypasses the Gemini call.
     _t_mem = time.monotonic()
-    (learned_facts, recent_memories, recent_summaries) = await asyncio.gather(
-        asyncio.to_thread(db_get_facts, target_user_id, 15),
-        asyncio.to_thread(db_get_memories_for_user, target_user_id, 6),
-        asyncio.to_thread(db_get_recent_summaries, target_user_id, 3),
-    )
+    try:
+        (learned_facts, recent_memories, recent_summaries) = await asyncio.gather(
+            asyncio.to_thread(db_get_facts, target_user_id, 15),
+            asyncio.to_thread(db_get_memories_for_user, target_user_id, limit=6),
+            asyncio.to_thread(db_get_recent_summaries, target_user_id, limit=3),
+        )
+    except Exception as _mem_err:
+        logger.warning(f"Memory context fetch failed (non-fatal): {_mem_err}")
+        learned_facts, recent_memories, recent_summaries = [], [], []
     logger.debug(f"⏱ Memory context loaded in {time.monotonic() - _t_mem:.3f}s (parallel)")
 
     memory_sections = []
