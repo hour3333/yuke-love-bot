@@ -420,3 +420,172 @@ def test_lingling_hi_scenario_with_mocked_gemini():
     asyncio.run(_test())
 
 
+def test_is_query_about_ling():
+    """Verify natural language queries about Ling are detected without slash commands."""
+    assert ai_service.is_query_about_ling("what was ling talking about today?") is True
+    assert ai_service.is_query_about_ling("What did she ask me?") is True
+    assert ai_service.is_query_about_ling("what did she say about her business?") is True
+    assert ai_service.is_query_about_ling("what did lingling say") is True
+    assert ai_service.is_query_about_ling("what are her plans for tomorrow") is True
+    assert ai_service.is_query_about_ling("did ling mention any problems?") is True
+    assert ai_service.is_query_about_ling("tell me what she said yesterday") is True
+    assert ai_service.is_query_about_ling("summarize her messages") is True
+    assert ai_service.is_query_about_ling("what did she text") is True
+    assert ai_service.is_query_about_ling("how is ling doing today?") is True
+
+    # Relays and general messages should NOT trigger
+    assert ai_service.is_query_about_ling("tell ling I love her") is False
+    assert ai_service.is_query_about_ling("tell ling that I will be late") is False
+    assert ai_service.is_query_about_ling("hi bot how are you") is False
+    assert ai_service.is_query_about_ling("write a python script") is False
+
+
+def test_analyze_and_store_ling_memory_mocked():
+    """Verify background task parses categories and saves to important_memories table."""
+    import asyncio
+    from unittest.mock import patch, AsyncMock
+
+    mock_extraction = (
+        "CATEGORY: plan | CONTENT: Has an accounting quiz on Thursday afternoon\n"
+        "CATEGORY: problem | CONTENT: Laptop charger stopped working\n"
+        "CATEGORY: topic | CONTENT: Discussing university exams"
+    )
+
+    async def _test():
+        test_user_id = 987654321
+        test_msg = "My laptop charger broke and I have an accounting quiz this Thursday"
+
+        with patch("ai_service.generate_gemini_response", AsyncMock(return_value=mock_extraction)):
+            await ai_service.analyze_and_store_ling_memory(test_msg, test_user_id)
+
+        memories = database.db_get_memories_for_user(test_user_id)
+        assert len(memories) >= 3
+
+        types = [m["memory_type"] for m in memories]
+        contents = [m["content"] for m in memories]
+        assert "plan" in types
+        assert "problem" in types
+        assert "topic" in types
+        assert any("accounting quiz" in c for c in contents)
+        assert any("Laptop charger" in c for c in contents)
+        # Original text preserved
+        assert all(m["original_text"] == test_msg for m in memories)
+
+    asyncio.run(_test())
+
+
+def test_answer_yuke_query_grounded_and_no_fabrication():
+    """Verify Yuke query retrieval is grounded on DB records and never invents missing information."""
+    import asyncio
+    from unittest.mock import patch, AsyncMock
+
+    async def _test():
+        # Scenario 1: No recorded messages from Ling
+        database.db_clear_user_history(config.GIRLFRIEND_USER_ID)
+        database._in_memory_memories[config.GIRLFRIEND_USER_ID].clear()
+        database._in_memory_summaries[config.GIRLFRIEND_USER_ID].clear()
+
+        with patch("ai_service.db_search_messages_by_date", return_value=[]), \
+             patch("ai_service.db_get_recent_messages_with_dates", return_value=[]), \
+             patch("ai_service.db_get_memories_for_user", return_value=[]), \
+             patch("ai_service.db_get_recent_summaries", return_value=[]):
+            empty_ans = await ai_service.answer_yuke_query_about_ling(
+                "what did ling say today?", config.OWNER_USER_ID
+            )
+            assert "Lingling hasn't texted me yet or there are no recorded messages" in empty_ans
+
+        # Scenario 2: Ling discussed exams, Yuke asks about business
+        mock_messages = [
+            {"id": 1, "role": "user", "text": "I spent all day studying biology", "created_at": time.time(), "date_str": "2026-09-23"}
+        ]
+        mock_memories = [
+            {"memory_type": "topic", "date_str": "2026-09-23", "content": "Studying biology", "original_text": "I spent all day studying biology"}
+        ]
+
+        expected_reply = "Ling hasn't mentioned anything about her business in our chats recently bro. She only talked about studying biology."
+        mock_gen = AsyncMock(return_value=expected_reply)
+
+        with patch("ai_service.db_search_messages_by_date", return_value=mock_messages), \
+             patch("ai_service.db_get_recent_messages_with_dates", return_value=mock_messages), \
+             patch("ai_service.db_get_memories_for_user", return_value=mock_memories), \
+             patch("ai_service.db_get_recent_summaries", return_value=[]), \
+             patch("ai_service.generate_gemini_response", mock_gen):
+            
+            ans = await ai_service.answer_yuke_query_about_ling(
+                "what did she say about her business?", config.OWNER_USER_ID
+            )
+            prompt_sent = mock_gen.call_args[0][0]
+            assert "Studying biology" in prompt_sent
+            assert "ZERO-FABRICATION" in prompt_sent
+            assert ans == expected_reply
+
+    asyncio.run(_test())
+
+
+def test_user_registration_in_database():
+    """Verify user registration records user_id, role, display_name in the database."""
+    test_uid = 11223344
+    database.db_record_user(test_uid, "lingling", "Ling Ling")
+    user = database.db_get_user(test_uid)
+    assert user is not None
+    assert user["user_id"] == test_uid
+    assert user["role"] == "lingling"
+    assert user["display_name"] == "Ling Ling"
+
+
+def test_sqlite_memory_tables_persistence():
+    """Verify SQLite persistence for messages, structured memories, and daily summaries."""
+    test_user_id = 77112233
+    d_str = config.get_cambodia_date()
+
+    # 1. Message saving with message_id and date_str
+    database.db_save_message(test_user_id, "user", "I need to prepare for my finance exam", message_id=12345, date_str=d_str)
+    database.db_save_message(test_user_id, "model", "You can do it!", message_id=12346, date_str=d_str)
+
+    by_date = database.db_search_messages_by_date(test_user_id, d_str)
+    assert len(by_date) >= 2
+    assert any("finance exam" in m["text"] for m in by_date)
+
+    by_kw = database.db_search_messages_by_keyword(test_user_id, "finance")
+    assert len(by_kw) >= 1
+    assert "finance exam" in by_kw[0]["text"]
+
+    # 2. Structured memory items with original text
+    saved_mem = database.db_save_memory_item(
+        user_id=test_user_id,
+        memory_type="plan",
+        content="Finance exam coming up",
+        original_text="I need to prepare for my finance exam",
+        date_str=d_str,
+    )
+    assert saved_mem is True
+    mems = database.db_get_memories_for_user(test_user_id, memory_type="plan")
+    assert len(mems) >= 1
+    assert mems[0]["content"] == "Finance exam coming up"
+    assert mems[0]["original_text"] == "I need to prepare for my finance exam"
+
+    # 3. Daily summary persistence
+    database.db_save_or_update_summary(
+        user_id=test_user_id,
+        date_str=d_str,
+        summary="Lingling studied for finance exam.",
+        topics="finance, exam, study",
+    )
+    summaries = database.db_get_recent_summaries(test_user_id)
+    assert len(summaries) >= 1
+    assert any(s["date_str"] == d_str and "finance exam" in s["summary"] for s in summaries)
+
+
+def test_cambodia_timezone_formatting():
+    """Verify Cambodia timezone calculations."""
+    d = config.get_cambodia_date()
+    assert len(d) == 10
+    assert d[4] == "-" and d[7] == "-"
+
+    t = config.format_cambodia_time(time.time())
+    assert len(t) >= 16
+    assert ":" in t
+    assert "M" in t  # AM or PM
+
+
+

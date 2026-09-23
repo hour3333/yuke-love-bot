@@ -5,11 +5,14 @@ distress detection, fact learning, mood classification, and PDF generation.
 """
 
 import os
+import re
 import time
 import asyncio
 import logging
 import tempfile
 import urllib.request
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from collections import defaultdict
 from html import escape
 from typing import List, Dict, Optional, Tuple
@@ -33,6 +36,9 @@ from config import (
     FONT_URL,
     get_user_role,
     get_system_prompt_for_role,
+    get_cambodia_date,
+    format_cambodia_time,
+    RELAY_TO_LING_PATTERNS,
 )
 from database import (
     db_save_message,
@@ -40,6 +46,13 @@ from database import (
     db_save_fact,
     db_get_facts,
     db_log_mood,
+    db_save_memory_item,
+    db_get_memories_for_user,
+    db_search_messages_by_date,
+    db_search_messages_by_keyword,
+    db_get_recent_messages_with_dates,
+    db_save_or_update_summary,
+    db_get_recent_summaries,
 )
 
 logger = logging.getLogger(__name__)
@@ -137,8 +150,8 @@ def validate_and_sanitize_response(reply: str, role: str) -> str:
         if "hiccup connecting to my thoughts" in clean and ("Lingling" in clean or "Yuke loves you" in clean):
             return "Hey Yuke, I had a little hiccup connecting to my thoughts bro, but I'm right here whenever you need me!"
 
-        # If the reply mistakenly starts with "Lingling," or "Ling,"
-        clean = re.sub(r"^(hey\s+)?(lingling|ling)[,!.]?\s*", "Hey Yuke, ", clean, flags=re.IGNORECASE)
+        # If the reply mistakenly starts with a greeting addressing Lingling
+        clean = re.sub(r"^(?:hey\s+(?:lingling|ling)\b|(?:lingling|ling)\s*[,!:])\s*", "Hey Yuke, ", clean, flags=re.IGNORECASE)
         # If it says "Yuke loves you" or similar, fix perspective
         clean = re.sub(
             r"\b(never\s+forget[:\s]+)?(remember\s+)?(that\s+)?yuke\s+loves\s+you(\s+endlessly)?\b",
@@ -149,8 +162,8 @@ def validate_and_sanitize_response(reply: str, role: str) -> str:
         clean = re.sub(r"\bprincess\b", "bro", clean, flags=re.IGNORECASE)
 
     elif role in ("lingling", "girlfriend"):
-        # If the reply mistakenly starts with "Hey Yuke," or "bro,"
-        clean = re.sub(r"^(hey\s+)?(yuke|bro|lyhour)[,!.]?\s*", "Hey Lingling, ", clean, flags=re.IGNORECASE)
+        # If the reply mistakenly starts with a greeting addressing Yuke
+        clean = re.sub(r"^(?:hey\s+(?:yuke|bro|lyhour)\b|(?:yuke|bro|lyhour)\s*[,!:])\s*", "Hey Lingling, ", clean, flags=re.IGNORECASE)
         clean = re.sub(r"\bbro\b", "girl", clean, flags=re.IGNORECASE)
 
     return clean
@@ -162,6 +175,7 @@ async def generate_companion_response(
     system_directive: Optional[str] = None,
     save_to_history: bool = True,
     user_id: Optional[int] = None,
+    message_id: Optional[int] = None,
 ) -> str:
     """
     Generate an intelligent companion response using conversation history and learned memories.
@@ -190,12 +204,25 @@ async def generate_companion_response(
             "⚠️ CURRENT SPEAKER: UNKNOWN user. Be polite, general, and do not disclose private details."
         )
 
-    # Load learned facts about user and append as memory directive
-    learned_facts = db_get_facts(target_user_id, limit=20)
-    memory_directive = ""
+    # Load learned facts, recent memories, and daily summaries for deep conversational memory
+    learned_facts = db_get_facts(target_user_id, limit=15)
+    recent_memories = db_get_memories_for_user(target_user_id, limit=6)
+    recent_summaries = db_get_recent_summaries(target_user_id, limit=3)
+
+    memory_sections = []
     if learned_facts:
         facts_lines = "\n".join(f"• {f}" for f in learned_facts)
-        memory_directive = f"\n[Things you remember about this person:\n{facts_lines}]"
+        memory_sections.append(f"Things you remember about this person:\n{facts_lines}")
+    if recent_memories:
+        mem_lines = "\n".join(f"• [{m.get('memory_type')}] {m.get('content')}" for m in recent_memories)
+        memory_sections.append(f"Recent topics/plans/questions from their messages:\n{mem_lines}")
+    if recent_summaries:
+        sum_lines = "\n".join(f"• {s.get('date_str')}: {s.get('summary')}" for s in recent_summaries)
+        memory_sections.append(f"Past days conversation summaries:\n{sum_lines}")
+
+    memory_directive = ""
+    if memory_sections:
+        memory_directive = "\n[" + "\n\n".join(memory_sections) + "]"
 
     combined_directive = f"{speaker_info} {system_directive or ''} {memory_directive}".strip()
     actual_prompt = f"[Context: {combined_directive}]\n{user_message}" if combined_directive else user_message
@@ -205,7 +232,9 @@ async def generate_companion_response(
     if save_to_history and has_user_text:
         clean_user_text = user_message.strip()
         history.append({"role": "user", "text": clean_user_text})
-        asyncio.create_task(asyncio.to_thread(db_save_message, target_user_id, "user", clean_user_text))
+        asyncio.create_task(
+            asyncio.to_thread(db_save_message, target_user_id, "user", clean_user_text, message_id=message_id)
+        )
         if len(history) > MAX_HISTORY_MESSAGES:
             history = history[-MAX_HISTORY_MESSAGES:]
             chat_histories[target_user_id] = history
@@ -396,6 +425,264 @@ async def extract_mood_from_message(chat_id: int, message: str) -> None:
                 logger.info(f"Mood logged for {chat_id}: {score} ({label})")
     except Exception as e:
         logger.error(f"Failed to extract mood: {e}")
+
+
+# ──────────────────────────────────────────────
+# Automatic Conversation Memory & Query Retrieval
+# ──────────────────────────────────────────────
+async def analyze_and_store_ling_memory(ling_message: str, user_id: int) -> None:
+    """
+    Background task: Automatically analyze Lingling's message and update conversation memory.
+    Extracts topics, details, questions, requests, plans, and problems.
+    Strictly forbids fabrication and feeling assumption.
+    """
+    cleaned = ling_message.strip().lower()
+    if len(cleaned) < 5 or cleaned in (
+        "ok", "okay", "yes", "no", "hi", "hey", "hello", "lol", "haha", "kk", "good", "fine", "bye", "gn", "gm"
+    ):
+        return
+
+    eval_prompt = (
+        "You are an objective conversation analyzer for Lingling's messages.\n"
+        f"Message sent by Lingling: \"{ling_message}\"\n\n"
+        "Extract any concrete items directly stated in her message under these categories:\n"
+        "- topic: The main topic or activity discussed\n"
+        "- detail: Important facts or details she directly stated\n"
+        "- question: Specific questions she asked\n"
+        "- request: Specific requests or favors she asked for\n"
+        "- plan: Upcoming plans, schedules, or events she mentioned\n"
+        "- problem: Direct problems, difficulties, or worries she explicitly mentioned\n\n"
+        "STRICT GROUNDING RULES:\n"
+        "1. DO NOT invent information or assume feelings that are not expressed in her messages.\n"
+        "2. Only extract information directly stated or clearly implied by her words.\n"
+        "3. If there is no meaningful information or it is just casual chatter, reply with 'NONE'.\n"
+        "4. Return each item on a separate line in the format:\n"
+        "CATEGORY: <topic|detail|question|request|plan|problem> | CONTENT: <short objective statement>\n\n"
+        "Examples:\n"
+        "CATEGORY: plan | CONTENT: Has an accounting quiz on Thursday afternoon\n"
+        "CATEGORY: request | CONTENT: Asked for help reviewing her assignment\n"
+        "CATEGORY: problem | CONTENT: Mentioned feeling exhausted from working late"
+    )
+
+    try:
+        output = await generate_gemini_response(
+            eval_prompt,
+            system_instruction="Extract only concrete, directly stated facts and statements. No assumptions or fabrications.",
+            max_output_tokens=150,
+        )
+        saved_any = False
+        today_date = get_cambodia_date()
+        for line in output.splitlines():
+            line_str = line.strip()
+            if "CATEGORY:" in line_str and "CONTENT:" in line_str:
+                parts = line_str.split("|", 1)
+                cat_part = parts[0].replace("CATEGORY:", "").strip().lower()
+                content_part = parts[1].replace("CONTENT:", "").strip()
+                if cat_part in ("topic", "detail", "question", "request", "plan", "problem") and content_part and content_part.upper() != "NONE":
+                    db_save_memory_item(
+                        user_id=user_id,
+                        memory_type=cat_part,
+                        content=content_part,
+                        original_text=ling_message,
+                        date_str=today_date,
+                    )
+                    saved_any = True
+                    logger.info(f"🧠 Saved memory for Ling [{cat_part}]: {content_part}")
+
+        # Update daily conversation summary if we have today's messages
+        today_msgs = db_search_messages_by_date(user_id, today_date)
+        ling_texts = [m["text"] for m in today_msgs if m.get("role") == "user"]
+        if len(ling_texts) >= 2 and (saved_any or len(ling_texts) % 3 == 0):
+            joined_msgs = "\n".join(f"- {t}" for t in ling_texts[-10:])
+            summary_prompt = (
+                "You are an objective summarizer. Create a 1-2 sentence factual summary of what Lingling discussed today, "
+                "based ONLY on her messages below. Do NOT assume feelings or invent details.\n\n"
+                f"Lingling's messages today:\n{joined_msgs}\n\n"
+                "Format your response as:\n"
+                "SUMMARY: <1-2 concise factual sentences>\n"
+                "TOPICS: <comma-separated key topics>"
+            )
+            summary_res = await generate_gemini_response(
+                summary_prompt,
+                system_instruction="Factual summary only. Zero fabrication.",
+                max_output_tokens=120,
+            )
+            s_text = ""
+            s_topics = ""
+            for s_line in summary_res.splitlines():
+                if s_line.upper().startswith("SUMMARY:"):
+                    s_text = s_line[8:].strip()
+                elif s_line.upper().startswith("TOPICS:"):
+                    s_topics = s_line[7:].strip()
+            if s_text:
+                db_save_or_update_summary(user_id, today_date, s_text, s_topics)
+                logger.info(f"📝 Updated daily summary for Ling ({today_date}): {s_text}")
+
+    except Exception as e:
+        logger.warning(f"Ling memory extraction error: {e}")
+
+
+def is_query_about_ling(user_message: str) -> bool:
+    """
+    Detect if Yuke is asking a natural question about Lingling's messages,
+    conversation topics, questions, requests, plans, or problems.
+    Does NOT require slash commands.
+    """
+    if not user_message:
+        return False
+    msg = user_message.lower().strip()
+
+    # Exclude relay triggers where Yuke wants to send a message to Ling
+    for pat in RELAY_TO_LING_PATTERNS:
+        if re.search(pat, msg, re.IGNORECASE):
+            return False
+
+    ling_pattern = r"(?:lingling|ling|she|her)"
+
+    query_patterns = [
+        # "what did/was/has ling/she say/said/talk/talking/mention/ask/text/discuss..."
+        rf"what\s+(?:did|was|has|is)\s+{ling_pattern}\s+(?:say|said|talking|talk|mention|asking|ask|text|message|tell|discuss)",
+        # "what was she/ling talking about / doing / up to"
+        rf"what\s+was\s+{ling_pattern}\s+(?:talking\s+about|doing|up\s+to)",
+        # "what did she/ling ask"
+        rf"what\s+did\s+{ling_pattern}\s+ask",
+        # "what did she/ling say about <topic>"
+        rf"what\s+did\s+{ling_pattern}\s+say\s+about",
+        # "what did she/ling text"
+        rf"what\s+did\s+{ling_pattern}\s+text",
+        # "did ling/she say/mention/ask/talk about..."
+        rf"did\s+{ling_pattern}\s+(?:say|mention|ask|talk|text|bring\s+up)",
+        # "what are ling's/her plans..."
+        rf"what\s+(?:are|were)\s+{ling_pattern}(?:'s|\s+)?\s*(?:plans|questions|requests|problems|concerns|updates|topics)",
+        # "any updates from/on ling/her..."
+        rf"(?:any|what)\s+updates?\s+(?:from|on|about)\s+{ling_pattern}",
+        # "tell me what ling/she said/talked about..."
+        rf"tell\s+me\s+what\s+{ling_pattern}\s+(?:said|talked|texted|asked|mentioned)",
+        # "how is/was ling doing/feeling/today"
+        rf"how\s+(?:is|was)\s+{ling_pattern}\s+(?:doing|feeling|today)",
+        rf"how(?:'s|\s+is)\s+{ling_pattern}",
+        # "summarize ling's/her conversation/day/messages"
+        rf"summarize\s+{ling_pattern}(?:'s|\s+)?\s*(?:conversation|day|messages|chat|texts)",
+        # "what has she been doing/talking about"
+        rf"what\s+has\s+{ling_pattern}\s+been\s+(?:doing|talking|saying)",
+        # "ling/lingling today/yesterday"
+        rf"\b{ling_pattern}\s+(?:today|yesterday|this\s+week)\b",
+    ]
+
+    for pat in query_patterns:
+        if re.search(pat, msg, re.IGNORECASE):
+            return True
+
+    return False
+
+
+async def answer_yuke_query_about_ling(user_message: str, user_id: int) -> str:
+    """
+    Answer Yuke's natural language question about Lingling's messages and conversation history.
+    Strictly grounded in database records: messages, memories, and summaries.
+    ZERO FABRICATION: If information is not in the records, explicitly states it was not found.
+    """
+    ling_id = GIRLFRIEND_USER_ID
+    msg_lower = user_message.lower()
+
+    # Determine date filters if any (Cambodia timezone)
+    now_cambodia = datetime.now(ZoneInfo("Asia/Phnom_Penh"))
+    target_date = None
+    if "today" in msg_lower:
+        target_date = now_cambodia.strftime("%Y-%m-%d")
+    elif "yesterday" in msg_lower:
+        target_date = (now_cambodia - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    # Fetch messages
+    if target_date:
+        messages = db_search_messages_by_date(ling_id, target_date)
+    else:
+        messages = db_get_recent_messages_with_dates(ling_id, limit=35)
+
+    # Keyword search if specific topics mentioned
+    keywords_to_check = []
+    for word in re.findall(r"\b[a-zA-Z]{4,}\b", msg_lower):
+        if word not in (
+            "what", "that", "this", "about", "today", "yesterday", "ling", "lingling",
+            "said", "talk", "talking", "tell", "asked", "mention", "mentioned", "with",
+            "from", "have", "been", "were", "does", "doing", "some", "more", "then"
+        ):
+            keywords_to_check.append(word)
+
+    keyword_messages = []
+    for kw in keywords_to_check[:3]:
+        matched = db_search_messages_by_keyword(ling_id, kw, limit=10)
+        keyword_messages.extend(matched)
+
+    # Deduplicate messages by id or (role, text, created_at)
+    seen_ids = set()
+    combined_messages = []
+    for m in messages + keyword_messages:
+        mid = m.get("id") or (m.get("created_at"), m.get("text"))
+        if mid not in seen_ids:
+            seen_ids.add(mid)
+            combined_messages.append(m)
+
+    # Fetch memories and summaries
+    memories = db_get_memories_for_user(ling_id, limit=25)
+    summaries = db_get_recent_summaries(ling_id, limit=7)
+
+    # Check if there is literally no recorded data for Lingling
+    if not combined_messages and not memories and not summaries:
+        return "I checked our conversation history bro, and Lingling hasn't texted me yet or there are no recorded messages from her."
+
+    # Build evidence document
+    lines = []
+    lines.append("=== RECORDED CONVERSATION MESSAGES FROM LINGLING (Asia/Phnom_Penh) ===")
+    for m in combined_messages[-30:]:
+        role = "Lingling" if m.get("role") == "user" else "Bot"
+        ts = format_cambodia_time(m.get("created_at"))
+        d_str = m.get("date_str", "")
+        lines.append(f"[{d_str} {ts}] {role}: \"{m.get('text', '')}\"")
+
+    if memories:
+        lines.append("\n=== EXTRACTED IMPORTANT MEMORIES FROM HER MESSAGES ===")
+        for mem in memories[:20]:
+            lines.append(f"• [{mem.get('memory_type')}] ({mem.get('date_str')}): {mem.get('content')} (Source text: \"{mem.get('original_text')}\")")
+
+    if summaries:
+        lines.append("\n=== RECENT DAILY SUMMARIES ===")
+        for s in summaries[:5]:
+            lines.append(f"• {s.get('date_str')}: {s.get('summary')} (Topics: {s.get('topics')})")
+
+    evidence_doc = "\n".join(lines)
+
+    query_prompt = f"""You are Yuke's loyal, trustworthy AI companion answering his question about his girlfriend Lingling's recent messages and conversations.
+Yuke's question: "{user_message}"
+
+Below is the verified record from the database of Lingling's messages, memories, and summaries:
+{evidence_doc}
+
+MANDATORY RULES:
+1. STRICT ZERO-FABRICATION: Answer based SOLELY on what Lingling actually said in the evidence above. Never invent conversations, assume feelings, or hallucinate events.
+2. IF NOT MENTIONED: If Yuke is asking about a topic, question, plan, or date that Lingling did NOT discuss or mention in the records, state directly and clearly that she has not mentioned it in her chats with the bot (e.g., "She hasn't mentioned anything about her business in our chats recently bro.").
+3. FACTUAL CITATION: If she did talk about it, clearly answer his question, mentioning what she said and approximately when/date if relevant.
+4. TONE & IDENTITY: Address Yuke directly as 'bro' or 'Yuke'. Be concise, honest, and helpful. Do NOT confuse Yuke and Lingling.
+"""
+
+    try:
+        reply = await generate_gemini_response(
+            query_prompt,
+            system_instruction="Strictly grounded question-answering assistant. Absolutely zero hallucinations or fabrications.",
+            max_output_tokens=300,
+        )
+        reply = validate_and_sanitize_response(reply, "yuke")
+        return reply
+    except Exception as e:
+        logger.error(f"Error answering Yuke query about Ling: {e}")
+        # Grounded fallback if Gemini fails:
+        if target_date:
+            today_ling = [m["text"] for m in combined_messages if m.get("role") == "user"]
+            if today_ling:
+                joined = "\n".join(f"• \"{t}\"" for t in today_ling[-5:])
+                return f"Here is what Ling texted me today bro:\n{joined}"
+            return f"Ling hasn't texted me anything today ({target_date}) bro."
+        return "I had trouble generating the answer bro, but you can ask me again in a second!"
 
 
 # ──────────────────────────────────────────────

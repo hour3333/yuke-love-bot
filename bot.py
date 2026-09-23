@@ -55,6 +55,7 @@ from database import (
     db_clear_user_history,
     db_get_facts,
     db_get_mood_summary,
+    db_record_user,
 )
 from ai_service import (
     chat_histories,
@@ -66,6 +67,9 @@ from ai_service import (
     extract_and_save_facts,
     extract_mood_from_message,
     create_and_send_pdf,
+    analyze_and_store_ling_memory,
+    is_query_about_ling,
+    answer_yuke_query_about_ling,
 )
 
 # ──────────────────────────────────────────────
@@ -663,7 +667,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_id = update.effective_user.id
     role = get_user_role(user_id)
     chat_id = update.effective_chat.id
+    message_id = update.effective_message.message_id
     user_message = update.effective_message.text
+    user_name = update.effective_user.full_name or update.effective_user.username or ""
+    db_record_user(user_id, role, display_name=user_name)
     logger.info(f"Telegram User ID: {user_id} | Detected role: {role.upper()} | Message: {user_message}")
 
     msg_lower = user_message.lower().strip()
@@ -720,7 +727,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await update.effective_message.reply_text("ok no worries, cancelled 👍")
             return
 
-        # Check if Owner is asking how Ling is doing
+        # ── Natural Language Memory & Conversation Query about Lingling (No Slash Commands) ──
+        if is_query_about_ling(user_message):
+            await update.effective_message.chat.send_action("typing")
+            answer = await answer_yuke_query_about_ling(user_message, user_id)
+            await update.effective_message.reply_text(answer)
+            return
+
+        # Check if Owner is asking how Ling is doing (legacy fallback)
         is_asking_ling = any(re.search(pat, msg_lower) for pat in HOW_IS_LING_PATTERNS)
         if is_asking_ling:
             await update.effective_message.chat.send_action("typing")
@@ -818,14 +832,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         chat_id=chat_id,
         user_message=user_message,
         user_id=user_id,
+        message_id=message_id,
     )
     await update.effective_message.reply_text(response)
 
-    # ── Background Tasks: Facts Extraction & Mood Monitoring ──
+    # ── Background Tasks: Facts Extraction, Mood Monitoring & Memory Analysis ──
     asyncio.create_task(extract_and_save_facts(chat_id, user_message, user_id=user_id))
     if role in ("lingling", "girlfriend"):
         asyncio.create_task(detect_and_report_ling_distress(context.bot, user_message))
         asyncio.create_task(extract_mood_from_message(chat_id, user_message))
+        asyncio.create_task(analyze_and_store_ling_memory(user_message, user_id))
 
 
 @authorized_only
@@ -837,6 +853,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     user_id = update.effective_user.id
     role = get_user_role(user_id)
     caption = update.effective_message.caption or ""
+    db_record_user(user_id, role, display_name=update.effective_user.full_name or "")
     logger.info(f"Telegram User ID: {user_id} | Detected role: {role.upper()} | Photo caption: '{caption}'")
 
     await update.effective_message.chat.send_action("typing")
@@ -926,6 +943,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not voice:
         return
 
+    db_record_user(user_id, role, display_name=update.effective_user.full_name or "")
     logger.info(f"Telegram User ID: {user_id} | Detected role: {role.upper()} | Voice duration: {getattr(voice, 'duration', 0)}s")
     await update.effective_message.chat.send_action("typing")
 

@@ -67,6 +67,21 @@ def get_user_role(user_id: int | None) -> str:
 # Timezone — Cambodia (UTC+7)
 TIMEZONE = pytz.timezone("Asia/Phnom_Penh")
 
+
+def get_cambodia_date(timestamp: float | None = None) -> str:
+    """Return date string 'YYYY-MM-DD' in Cambodia timezone."""
+    from datetime import datetime
+    dt = datetime.fromtimestamp(timestamp, TIMEZONE) if timestamp is not None else datetime.now(TIMEZONE)
+    return dt.strftime("%Y-%m-%d")
+
+
+def format_cambodia_time(timestamp: float | None = None) -> str:
+    """Return friendly timestamp string 'YYYY-MM-DD HH:MM' in Cambodia timezone."""
+    from datetime import datetime
+    dt = datetime.fromtimestamp(timestamp, TIMEZONE) if timestamp is not None else datetime.now(TIMEZONE)
+    return dt.strftime("%Y-%m-%d %I:%M %p")
+
+
 # History & Rate Limiting
 MAX_HISTORY_MESSAGES = 30
 DISTRESS_ALERT_COOLDOWN = 600  # 10 minutes between alerts
@@ -75,6 +90,9 @@ DISTRESS_ALERT_COOLDOWN = 600  # 10 minutes between alerts
 FONT_DIR = "/tmp/bot_fonts"
 FONT_FILE = os.path.join(FONT_DIR, "DejaVuSans.ttf")
 FONT_URL = "https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans.ttf"
+
+# SQLite Local Database (for persistent offline/local storage when DATABASE_URL is unset)
+SQLITE_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "bot_memory.db")
 
 # Important Dates
 RELATIONSHIP_START_YEAR = 2025
