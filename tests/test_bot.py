@@ -588,4 +588,146 @@ def test_cambodia_timezone_formatting():
     assert "M" in t  # AM or PM
 
 
+def test_cosine_similarity():
+    """Verify cosine similarity calculation between vectors."""
+    v1 = [1.0, 0.0, 0.0]
+    v2 = [1.0, 0.0, 0.0]
+    v3 = [0.0, 1.0, 0.0]
+    v4 = [0.7071, 0.7071, 0.0]
+
+    assert abs(database.cosine_similarity(v1, v2) - 1.0) < 1e-4
+    assert abs(database.cosine_similarity(v1, v3) - 0.0) < 1e-4
+    assert abs(database.cosine_similarity(v1, v4) - 0.7071) < 1e-3
+    assert database.cosine_similarity([], []) == 0.0
+    assert database.cosine_similarity([1, 2], [1]) == 0.0
+
+
+def test_embeddings_persistence_and_search():
+    """Verify storing vector embeddings and performing similarity search."""
+    uid = 99887766
+    v_finance = [1.0, 0.0, 0.0]
+    v_exam = [0.9, 0.1, 0.0]
+    v_boba = [0.0, 1.0, 0.0]
+
+    database.db_save_embedding(uid, "I have a finance exam on Tuesday", v_finance, message_id=101)
+    database.db_save_embedding(uid, "Getting ready for accounting test", v_exam, message_id=102)
+    database.db_save_embedding(uid, "I want some matcha boba tea", v_boba, message_id=103)
+
+    # Search for something close to finance
+    query_vec = [0.95, 0.05, 0.0]
+    results = database.db_search_similar_messages(uid, query_vec, top_k=2, threshold=0.5)
+
+    assert len(results) >= 2
+    assert "finance exam" in results[0]["text"]
+    assert results[0]["score"] > 0.8
+    # Boba should not appear or have low score
+    assert all("matcha" not in r["text"] for r in results)
+
+
+def test_user_profile_persistence():
+    """Verify user profile saving and loading in SQLite database."""
+    uid = 44556677
+    profile_data = {
+        "favorite_things": ["matcha latte", "croissants"],
+        "ongoing_topics": ["accounting exam prep"],
+        "recurring_concerns": ["feeling sleepy early"],
+    }
+    database.db_save_user_profile(uid, profile_data)
+
+    loaded = database.db_get_user_profile(uid)
+    assert loaded["favorite_things"] == ["matcha latte", "croissants"]
+    assert loaded["ongoing_topics"] == ["accounting exam prep"]
+    assert loaded["recurring_concerns"] == ["feeling sleepy early"]
+
+
+def test_extract_text_from_response():
+    """Verify extract_text_from_response safely parses candidate text and ignores thinking parts."""
+    from unittest.mock import MagicMock
+
+    # 1. Normal response with text
+    part_mock = MagicMock()
+    part_mock.text = "Hello world!"
+    del part_mock.thought  # Not a thought
+
+    cand_mock = MagicMock()
+    cand_mock.content.parts = [part_mock]
+
+    resp_mock = MagicMock()
+    resp_mock.candidates = [cand_mock]
+    resp_mock.text = "Hello world!"
+
+    assert ai_service.extract_text_from_response(resp_mock) == "Hello world!"
+
+    # 2. Response with thinking parts followed by actual response
+    thought_mock = MagicMock()
+    thought_mock.thought = True
+    thought_mock.text = "Thinking about user intent..."
+
+    text_mock = MagicMock()
+    text_mock.thought = False
+    text_mock.text = "The actual answer to the question."
+
+    cand2 = MagicMock()
+    cand2.content.parts = [thought_mock, text_mock]
+    resp2 = MagicMock()
+    resp2.candidates = [cand2]
+    resp2.text = None
+
+    assert ai_service.extract_text_from_response(resp2) == "The actual answer to the question."
+
+    # 3. None response
+    assert ai_service.extract_text_from_response(None) == ""
+
+
+def test_analyze_ling_message_holistically():
+    """Verify analyze_ling_message_holistically processes emotions, distress, facts, and profile in one shot."""
+    import asyncio
+    from unittest.mock import patch, AsyncMock, MagicMock
+
+    uid = 33445566
+    json_response = """```json
+    {
+        "emotional_state": {"score": 2, "label": "stressed", "reason": "Exam preparation stress"},
+        "distress": {"is_distressed": true, "urgency": "medium", "summary": "She is overwhelmed studying for accounting"},
+        "facts": ["Lingling has an accounting exam on Friday", "She stayed up late studying"],
+        "memories": [
+            {"type": "plan", "content": "Studying for accounting exam until Friday"},
+            {"type": "problem", "content": "Overwhelmed with chapter 5 material"}
+        ],
+        "profile_updates": {
+            "favorite_things": [],
+            "ongoing_topics": ["accounting exam"],
+            "recurring_concerns": ["exam anxiety"]
+        }
+    }
+    ```"""
+
+    mock_generate = AsyncMock(return_value=json_response)
+    mock_bot = MagicMock()
+    mock_bot.send_message = AsyncMock()
+
+    with patch("ai_service.generate_gemini_response", mock_generate), \
+         patch("ai_service.embed_and_save_message_async", AsyncMock()):
+
+        asyncio.run(ai_service.analyze_ling_message_holistically(
+            ling_message="I'm so stressed about this accounting exam chapter 5",
+            user_id=uid,
+            bot=mock_bot
+        ))
+
+        # Check facts saved
+        facts = database.db_get_facts(uid)
+        assert any("accounting exam on Friday" in f for f in facts)
+
+        # Check memories saved
+        mems = database.db_get_memories_for_user(uid)
+        assert any("chapter 5" in m["content"] for m in mems)
+
+        # Check profile updated
+        prof = database.db_get_user_profile(uid)
+        assert "accounting exam" in prof.get("ongoing_topics", [])
+        assert "exam anxiety" in prof.get("recurring_concerns", [])
+
+
+
 

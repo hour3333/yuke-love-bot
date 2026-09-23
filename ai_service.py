@@ -6,6 +6,7 @@ distress detection, fact learning, mood classification, and PDF generation.
 
 import os
 import re
+import json
 import time
 import asyncio
 import logging
@@ -15,7 +16,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from collections import defaultdict
 from html import escape
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Tuple, Any
 
 from telegram import Bot
 from google import genai
@@ -53,7 +54,13 @@ from database import (
     db_get_recent_messages_with_dates,
     db_save_or_update_summary,
     db_get_recent_summaries,
+    db_save_user_profile,
+    db_get_user_profile,
+    db_save_embedding,
+    db_get_embeddings_for_user,
+    db_search_similar_messages,
 )
+
 
 logger = logging.getLogger(__name__)
 
@@ -114,19 +121,22 @@ def build_gemini_config(
     model_name: str,
     *,
     system_instruction: str = SYSTEM_PROMPT,
-    max_output_tokens: int = 600,
-    use_thinking: bool = False,
+    max_output_tokens: int = 1200,
+    thinking_level: str = "low",
+    use_thinking: bool = True,
 ) -> types.GenerateContentConfig:
-    """Build an optimized chat config for fast responses without token starvation."""
+    """Build an optimized chat config with reasoning capabilities without token starvation."""
     config_args = {
         "system_instruction": system_instruction,
         "max_output_tokens": max_output_tokens,
     }
-    # For models supporting thinking_config, set minimal to avoid starving answer tokens
+    # For models supporting thinking_config, configure appropriate level
     if any(v in model_name for v in ("3.5", "3.6", "3.7", "3.8")):
-        config_args["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
+        lvl = thinking_level.lower() if use_thinking else "minimal"
+        config_args["thinking_config"] = types.ThinkingConfig(thinking_level=lvl)
     elif "2.5" in model_name:
-        config_args["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        budget = 1024 if use_thinking else 0
+        config_args["thinking_config"] = types.ThinkingConfig(thinking_budget=budget)
     return types.GenerateContentConfig(**config_args)
 
 
@@ -134,7 +144,8 @@ async def generate_gemini_response(
     contents,
     *,
     system_instruction: str = SYSTEM_PROMPT,
-    max_output_tokens: int = 600,
+    max_output_tokens: int = 1200,
+    thinking_level: str = "low",
 ) -> str:
     """
     Generate response through Gemini with model fallbacks without blocking the event loop.
@@ -151,7 +162,7 @@ async def generate_gemini_response(
 
     last_error = None
     for model_name in GEMINI_MODELS:
-        for use_thinking in (False, True):
+        for use_thinking in (True, False):
             try:
                 _t0 = time.monotonic()
                 response = await asyncio.to_thread(
@@ -162,6 +173,7 @@ async def generate_gemini_response(
                         model_name,
                         system_instruction=system_instruction,
                         max_output_tokens=max_output_tokens,
+                        thinking_level=thinking_level,
                         use_thinking=use_thinking,
                     ),
                 )
@@ -183,12 +195,55 @@ async def generate_gemini_response(
                     break  # Skip to next model
 
                 if is_model_not_found:
-                    # Model unavailable — skip thinking=True retry, go to next model
+                    # Model unavailable — skip retry, go to next model
                     break
 
                 await asyncio.sleep(0.1)
 
     raise RuntimeError(f"All Gemini models failed: {last_error}")
+
+
+async def get_embedding(text: str) -> List[float]:
+    """Generate vector embedding for text using gemini-embedding-001 (256-dim)."""
+    if not gemini_client or not text or not text.strip():
+        return []
+    try:
+        res = await asyncio.to_thread(
+            gemini_client.models.embed_content,
+            model="gemini-embedding-001",
+            contents=text.strip(),
+            config=types.EmbedContentConfig(output_dimensionality=256),
+        )
+        if hasattr(res, "embedding") and res.embedding and res.embedding.values:
+            return list(res.embedding.values)
+        if hasattr(res, "embeddings") and res.embeddings and res.embeddings[0].values:
+            return list(res.embeddings[0].values)
+    except Exception as e:
+        logger.debug(f"Failed to generate embedding: {e}")
+    return []
+
+
+async def semantic_search_history(user_id: int, query: str, top_k: int = 6) -> List[Dict[str, Any]]:
+    """Perform vector similarity search over historical messages and memories."""
+    if not query or len(query.strip()) < 4:
+        return []
+    query_vec = await get_embedding(query)
+    if not query_vec:
+        return []
+    return db_search_similar_messages(user_id, query_vec, top_k=top_k, threshold=0.45)
+
+
+async def embed_and_save_message_async(user_id: int, text: str, message_id: Optional[int] = None) -> None:
+    """Background task: generate and persist vector embedding for a conversation message."""
+    if not text or len(text.strip()) < 8:
+        return
+    try:
+        vec = await get_embedding(text)
+        if vec:
+            db_save_embedding(user_id, text, vec, message_id=message_id)
+    except Exception as e:
+        logger.debug(f"Failed to embed message: {e}")
+
 
 
 
@@ -263,22 +318,49 @@ async def generate_companion_response(
             "⚠️ CURRENT SPEAKER: UNKNOWN user. Be polite, general, and do not disclose private details."
         )
 
-    # ── Load memory context: fetch facts, memories, summaries CONCURRENTLY ──
-    # Previously sequential (3 DB round-trips in series); now parallel via asyncio.gather.
-    # Wrapped in try/except so a DB failure here never bypasses the Gemini call.
+    # ── Load memory context: fetch facts, memories, summaries, profile & semantic matches CONCURRENTLY ──
     _t_mem = time.monotonic()
     try:
-        (learned_facts, recent_memories, recent_summaries) = await asyncio.gather(
+        fetch_tasks = [
             asyncio.to_thread(db_get_facts, target_user_id, 15),
-            asyncio.to_thread(db_get_memories_for_user, target_user_id, limit=6),
+            asyncio.to_thread(db_get_memories_for_user, target_user_id, limit=8),
             asyncio.to_thread(db_get_recent_summaries, target_user_id, limit=3),
-        )
+            asyncio.to_thread(db_get_user_profile, target_user_id),
+        ]
+        if len(user_message.strip()) > 8:
+            fetch_tasks.append(semantic_search_history(target_user_id, user_message, top_k=4))
+        else:
+            fetch_tasks.append(asyncio.sleep(0, result=[]))
+
+        results = await asyncio.gather(*fetch_tasks, return_exceptions=True)
+        learned_facts = results[0] if isinstance(results[0], list) else []
+        recent_memories = results[1] if isinstance(results[1], list) else []
+        recent_summaries = results[2] if isinstance(results[2], list) else []
+        user_profile = results[3] if isinstance(results[3], dict) else {}
+        semantic_matches = results[4] if isinstance(results[4], list) else []
     except Exception as _mem_err:
         logger.warning(f"Memory context fetch failed (non-fatal): {_mem_err}")
-        learned_facts, recent_memories, recent_summaries = [], [], []
+        learned_facts, recent_memories, recent_summaries, user_profile, semantic_matches = [], [], [], {}, []
     logger.debug(f"⏱ Memory context loaded in {time.monotonic() - _t_mem:.3f}s (parallel)")
 
     memory_sections = []
+    # User Profile synthesis
+    if user_profile and any(user_profile.get(k) for k in ("personality_traits", "favorite_things", "ongoing_topics", "recurring_concerns")):
+        prof_lines = []
+        if user_profile.get("favorite_things"):
+            prof_lines.append(f"Favorites: {', '.join(user_profile['favorite_things'][:6])}")
+        if user_profile.get("ongoing_topics"):
+            prof_lines.append(f"Active topics/classes: {', '.join(user_profile['ongoing_topics'][:5])}")
+        if user_profile.get("recurring_concerns"):
+            prof_lines.append(f"Current worries/stressors: {', '.join(user_profile['recurring_concerns'][:4])}")
+        if prof_lines:
+            memory_sections.append("User Profile Context:\n" + "\n".join(f"• {p}" for p in prof_lines))
+
+    # Relevant past conversation context retrieved semantically
+    if semantic_matches:
+        sem_lines = "\n".join(f"• \"{m['text']}\"" for m in semantic_matches)
+        memory_sections.append(f"Related past conversation context:\n{sem_lines}")
+
     if learned_facts:
         facts_lines = "\n".join(f"• {f}" for f in learned_facts)
         memory_sections.append(f"Things you remember about this person:\n{facts_lines}")
@@ -304,6 +386,8 @@ async def generate_companion_response(
         asyncio.create_task(
             asyncio.to_thread(db_save_message, target_user_id, "user", clean_user_text, message_id=message_id)
         )
+        # Background task: embed message for future semantic matching
+        asyncio.create_task(embed_and_save_message_async(target_user_id, clean_user_text, message_id=message_id))
         if len(history) > MAX_HISTORY_MESSAGES:
             history = history[-MAX_HISTORY_MESSAGES:]
             chat_histories[target_user_id] = history
@@ -331,7 +415,10 @@ async def generate_companion_response(
         bot_reply = await generate_gemini_response(
             contents,
             system_instruction=system_instruction,
+            max_output_tokens=1200,
+            thinking_level="low",
         )
+
         if not bot_reply:
             if role in ("yuke", "owner"):
                 bot_reply = "Hey Yuke! I'm right here bro, what's on your mind? 😄"
@@ -368,9 +455,136 @@ async def generate_companion_response(
         return "I had a temporary issue connecting to my thoughts. Please try texting me again in a moment!"
 
 
+async def analyze_ling_message_holistically(ling_message: str, user_id: int, bot: Bot) -> None:
+    """
+    Unified Deep Message Analysis:
+    Combines emotional classification, distress detection, fact extraction,
+    structured memory recording, and user profiling into a single intelligent pass.
+    Prevents API quota starvation and analyzes messages in full holistic context.
+    """
+    global last_distress_alert_time, _quota_exhausted_until
+
+    if time.monotonic() < _quota_exhausted_until:
+        return
+
+    cleaned = ling_message.strip()
+    if len(cleaned) < 8 or cleaned.lower() in (
+        "ok", "okay", "yes", "no", "hi", "hey", "hello", "lol", "haha", "kk", "good", "fine", "bye", "gn", "gm"
+    ):
+        return
+
+    # Check distress cooldown
+    now = time.time()
+    can_alert_distress = (now - last_distress_alert_time) >= DISTRESS_ALERT_COOLDOWN
+
+    prompt = f"""You are an empathetic, emotionally intelligent analyzer for Lingling (girlfriend of Yuke).
+Analyze her latest message in full context:
+Message: "{ling_message}"
+
+Perform a complete psychological and contextual evaluation across these dimensions:
+1. emotional_state:
+   - score: 1 to 5 (1=very sad/distressed, 2=sad/stressed, 3=neutral/okay, 4=happy/good, 5=very happy/loving)
+   - label: very_sad, sad, stressed, tired, neutral, okay, happy, excited, loving
+   - implicit_tone: concise description of unspoken feelings or underlying subtext
+2. distress:
+   - is_distressed: true if she is crying, sad, overwhelmed, feeling sick, having breakdown, or needs Yuke's comfort; false otherwise
+   - summary: concise 1-2 sentence explanation of why she is feeling down/what the issue is, or null
+3. facts: list of NEW concrete personal facts, food/drink preferences, study habits, or personal details (empty list if none)
+4. memories: list of concrete items directly stated:
+   - type: one of "topic", "detail", "question", "request", "plan", "problem"
+   - content: short objective description of what she directly stated
+5. profile_updates:
+   - favorite_things: any new favorite foods, hobbies, items
+   - ongoing_topics: active classes, projects, activities
+   - recurring_concerns: worries or stressors
+
+STRICT GROUNDING: Do not invent facts or assume feelings not expressed.
+Output strictly valid JSON with this exact structure:
+{{
+  "emotional_state": {{"score": 4, "label": "happy", "implicit_tone": "excited about finished classes"}},
+  "distress": {{"is_distressed": false, "summary": null}},
+  "facts": [],
+  "memories": [],
+  "profile_updates": {{"favorite_things": [], "ongoing_topics": [], "recurring_concerns": []}}
+}}"""
+
+    try:
+        raw_output = await generate_gemini_response(
+            prompt,
+            system_instruction="You are a strict contextual analyzer. Respond with valid JSON only.",
+            max_output_tokens=600,
+            thinking_level="low",
+        )
+
+        # Parse JSON output safely
+        json_str = raw_output.strip()
+        if "```json" in json_str:
+            json_str = json_str.split("```json", 1)[1].split("```", 1)[0].strip()
+        elif "```" in json_str:
+            json_str = json_str.split("```", 1)[1].split("```", 1)[0].strip()
+
+        data = json.loads(json_str)
+
+        # 1. Log mood
+        emo = data.get("emotional_state") or {}
+        score = emo.get("score")
+        label = emo.get("label")
+        if isinstance(score, int) and label and 1 <= score <= 5:
+            db_log_mood(user_id, score, str(label).lower().replace(" ", "_"))
+
+        # 2. Check distress & alert Yuke
+        distress = data.get("distress") or {}
+        if distress.get("is_distressed") and can_alert_distress:
+            summary = distress.get("summary") or "She seems to be feeling down or stressed right now."
+            last_distress_alert_time = now
+            alert_msg = (
+                f"🚨 <b>Heads up Yuke! Ling might need you rn:</b>\n\n"
+                f"💬 <b>What she texted:</b> \"{escape(ling_message)}\"\n\n"
+                f"🔍 <b>What's up:</b> {escape(summary)}\n\n"
+                f"💡 She seems stressed or upset. Might be a great time to call or comfort her 💕"
+            )
+            await bot.send_message(
+                chat_id=OWNER_USER_ID,
+                text=alert_msg,
+                parse_mode="HTML",
+            )
+            logger.info(f"Reported Ling's distress to Yuke: {summary}")
+
+        # 3. Save facts
+        for f in data.get("facts") or []:
+            if isinstance(f, str) and len(f.strip()) > 3 and "NONE" not in f.upper():
+                db_save_fact(user_id, f.strip())
+
+        # 4. Save memories
+        today_date = get_cambodia_date()
+        for item in data.get("memories") or []:
+            if isinstance(item, dict) and item.get("type") and item.get("content"):
+                m_type = str(item["type"]).lower()
+                m_content = str(item["content"]).strip()
+                if m_type in ("topic", "detail", "question", "request", "plan", "problem") and m_content:
+                    db_save_memory_item(user_id, m_type, m_content, ling_message, today_date)
+
+        # 5. Update user profile
+        prof_updates = data.get("profile_updates") or {}
+        if prof_updates and any(prof_updates.values()):
+            current_profile = db_get_user_profile(user_id)
+            for k in ("favorite_things", "ongoing_topics", "recurring_concerns"):
+                new_vals = prof_updates.get(k) or []
+                existing = current_profile.get(k) or []
+                merged = list(dict.fromkeys(existing + [v for v in new_vals if v and v not in existing]))
+                current_profile[k] = merged[-15:]
+            db_save_user_profile(user_id, current_profile)
+
+        # 6. Save embedding vector for semantic search
+        await embed_and_save_message_async(user_id, ling_message)
+
+    except Exception as e:
+        logger.warning(f"Holistic message analysis skipped or failed: {e}")
+
 
 async def detect_and_report_ling_distress(bot: Bot, ling_message: str) -> None:
     """Analyze Ling's message and privately report to Yuke if she is upset, stressed, or struggling."""
+
     global last_distress_alert_time
 
     # Quota protection: skip background AI check if rate-limited
@@ -715,6 +929,9 @@ async def answer_yuke_query_about_ling(user_message: str, user_id: int) -> str:
         matched = db_search_messages_by_keyword(ling_id, kw, limit=10)
         keyword_messages.extend(matched)
 
+    # Semantic search: find relevant messages across time even without exact keywords
+    semantic_matches = await semantic_search_history(ling_id, user_message, top_k=8)
+
     # Deduplicate messages by id or (role, text, created_at)
     seen_ids = set()
     combined_messages = []
@@ -724,12 +941,13 @@ async def answer_yuke_query_about_ling(user_message: str, user_id: int) -> str:
             seen_ids.add(mid)
             combined_messages.append(m)
 
-    # Fetch memories and summaries
+    # Fetch memories, summaries, and profile
     memories = db_get_memories_for_user(ling_id, limit=25)
     summaries = db_get_recent_summaries(ling_id, limit=7)
+    profile = db_get_user_profile(ling_id)
 
     # Check if there is literally no recorded data for Lingling
-    if not combined_messages and not memories and not summaries:
+    if not combined_messages and not memories and not summaries and not semantic_matches:
         return "I checked our conversation history bro, and Lingling hasn't texted me yet or there are no recorded messages from her."
 
     # Build evidence document
@@ -741,10 +959,24 @@ async def answer_yuke_query_about_ling(user_message: str, user_id: int) -> str:
         d_str = m.get("date_str", "")
         lines.append(f"[{d_str} {ts}] {role}: \"{m.get('text', '')}\"")
 
+    if semantic_matches:
+        lines.append("\n=== SEMANTICALLY RELEVANT MESSAGES ACROSS CONVERSATION HISTORY ===")
+        for sm in semantic_matches:
+            lines.append(f"• (Relevance: {sm['score']:.2f}) \"{sm['text']}\"")
+
     if memories:
         lines.append("\n=== EXTRACTED IMPORTANT MEMORIES FROM HER MESSAGES ===")
         for mem in memories[:20]:
             lines.append(f"• [{mem.get('memory_type')}] ({mem.get('date_str')}): {mem.get('content')} (Source text: \"{mem.get('original_text')}\")")
+
+    if profile and any(profile.get(k) for k in ("personality_traits", "favorite_things", "ongoing_topics", "recurring_concerns")):
+        lines.append("\n=== KNOWN USER PROFILE INSIGHTS ===")
+        if profile.get("ongoing_topics"):
+            lines.append(f"• Active topics: {', '.join(profile['ongoing_topics'])}")
+        if profile.get("recurring_concerns"):
+            lines.append(f"• Recurring concerns: {', '.join(profile['recurring_concerns'])}")
+        if profile.get("favorite_things"):
+            lines.append(f"• Known favorites: {', '.join(profile['favorite_things'])}")
 
     if summaries:
         lines.append("\n=== RECENT DAILY SUMMARIES ===")
@@ -759,21 +991,25 @@ Yuke's question: "{user_message}"
 Below is the verified record from the database of Lingling's messages, memories, and summaries:
 {evidence_doc}
 
-MANDATORY RULES:
-1. STRICT ZERO-FABRICATION: Answer based SOLELY on what Lingling actually said in the evidence above. Never invent conversations, assume feelings, or hallucinate events.
-2. IF NOT MENTIONED: If Yuke is asking about a topic, question, plan, or date that Lingling did NOT discuss or mention in the records, state directly and clearly that she has not mentioned it in her chats with the bot (e.g., "She hasn't mentioned anything about her business in our chats recently bro.").
-3. FACTUAL CITATION: If she did talk about it, clearly answer his question, mentioning what she said and approximately when/date if relevant.
-4. TONE & IDENTITY: Address Yuke directly as 'bro' or 'Yuke'. Be concise, honest, and helpful. Do NOT confuse Yuke and Lingling.
+REASONING INSTRUCTIONS:
+1. Break down Yuke's query: identify what specific topic, person, exam, plan, or feeling he is inquiring about.
+2. Cross-reference evidence: look at recent messages, semantically relevant matches, memories, and profile insights.
+3. Synthesize the answer logically: connect related threads across time to provide clear, helpful context.
+4. STRICT ZERO-FABRICATION: Answer based SOLELY on what Lingling actually said in the evidence above. Never invent conversations, assume feelings, or hallucinate events.
+5. IF NOT MENTIONED: If Yuke is asking about a topic, question, plan, or date that Lingling did NOT discuss or mention in the records, state directly and clearly that she has not mentioned it in her chats with the bot (e.g., "She hasn't mentioned anything about her business in our chats recently bro.").
+6. TONE & IDENTITY: Address Yuke directly as 'bro' or 'Yuke'. Be concise, honest, and helpful. Do NOT confuse Yuke and Lingling.
 """
 
     try:
         reply = await generate_gemini_response(
             query_prompt,
-            system_instruction="Strictly grounded question-answering assistant. Absolutely zero hallucinations or fabrications.",
-            max_output_tokens=300,
+            system_instruction="Strictly grounded question-answering assistant. Multi-step reasoning with zero hallucinations.",
+            max_output_tokens=600,
+            thinking_level="medium",
         )
         reply = validate_and_sanitize_response(reply, "yuke")
         return reply
+
     except Exception as e:
         logger.error(f"Error answering Yuke query about Ling: {e}")
         # Grounded fallback if Gemini fails:

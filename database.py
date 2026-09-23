@@ -15,6 +15,8 @@ Performance notes:
 
 import os
 import time
+import json
+import math
 import sqlite3
 import logging
 import contextlib
@@ -42,6 +44,8 @@ _in_memory_messages: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
 _in_memory_moods: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
 _in_memory_memories: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
 _in_memory_summaries: Dict[int, Dict[str, Dict[str, Any]]] = defaultdict(dict)
+_in_memory_profiles: Dict[int, Dict[str, Any]] = {}
+_in_memory_embeddings: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
 
 # ── Per-user record throttle: skip DB upsert if seen within last 3600 s ───
 _user_last_seen: Dict[int, float] = {}
@@ -269,6 +273,31 @@ def init_db() -> None:
                 """
             )
 
+            # 8. User Profiles Table (Synthesized long-term personality, preferences & concerns)
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS user_profiles (
+                    user_id BIGINT PRIMARY KEY,
+                    profile_json TEXT NOT NULL,
+                    updated_at {real_type} NOT NULL
+                );
+                """
+            )
+
+            # 9. Message Embeddings Table (Semantic vector representations for similarity search)
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS message_embeddings (
+                    id {id_type},
+                    user_id BIGINT NOT NULL,
+                    message_id BIGINT DEFAULT NULL,
+                    text TEXT NOT NULL,
+                    vector TEXT NOT NULL,
+                    created_at {real_type} NOT NULL
+                );
+                """
+            )
+
             # ── Performance indexes (safe: CREATE INDEX IF NOT EXISTS) ────
             index_stmts = [
                 # messages: most-read queries filter by chat_id + created_at or date_str
@@ -282,7 +311,10 @@ def init_db() -> None:
                 "CREATE INDEX IF NOT EXISTS idx_facts_chat            ON facts (chat_id);",
                 # conversation_summaries: filter by user_id (date_str already in UNIQUE constraint)
                 "CREATE INDEX IF NOT EXISTS idx_summaries_user        ON conversation_summaries (user_id);",
+                # message_embeddings: filter by user_id
+                "CREATE INDEX IF NOT EXISTS idx_embeddings_user       ON message_embeddings (user_id);",
             ]
+
             for stmt in index_stmts:
                 try:
                     cur.execute(stmt)
@@ -756,3 +788,159 @@ def db_get_mood_summary(chat_id: int, days: int = 7) -> List[Dict[str, Any]]:
         for m in _in_memory_moods[chat_id]
         if m["at"] > since
     ]
+
+
+# ──────────────────────────────────────────────
+# User Profiles (Synthesized Long-Term Personality & Insights)
+# ──────────────────────────────────────────────
+def db_save_user_profile(user_id: int, profile: Dict[str, Any]) -> None:
+    """Save or update synthesized long-term profile data for a user."""
+    now = time.time()
+    _in_memory_profiles[user_id] = profile
+
+    profile_json = json.dumps(profile, ensure_ascii=False)
+    query = """
+        INSERT INTO user_profiles (user_id, profile_json, updated_at)
+        VALUES (%s, %s, %s)
+        ON CONFLICT (user_id) DO UPDATE SET
+            profile_json = excluded.profile_json,
+            updated_at = excluded.updated_at
+    """
+    _run_sql(query, (user_id, profile_json, now))
+
+
+def db_get_user_profile(user_id: int) -> Dict[str, Any]:
+    """Retrieve synthesized profile for a user, returning default dict if not found."""
+    if user_id in _in_memory_profiles:
+        return _in_memory_profiles[user_id]
+
+    query = "SELECT profile_json FROM user_profiles WHERE user_id = %s"
+    row = _run_sql(query, (user_id,), fetch="one")
+    if row:
+        raw_json = row[0] if _USE_POSTGRES else row["profile_json"]
+        try:
+            parsed = json.loads(raw_json)
+            _in_memory_profiles[user_id] = parsed
+            return parsed
+        except Exception as e:
+            logger.warning(f"Failed to parse profile JSON for {user_id}: {e}")
+
+    return {
+        "personality_traits": [],
+        "favorite_things": [],
+        "recurring_concerns": [],
+        "ongoing_topics": [],
+        "priorities": [],
+        "summary": "",
+    }
+
+
+# ──────────────────────────────────────────────
+# Vector Embeddings & Semantic Search
+# ──────────────────────────────────────────────
+def cosine_similarity(v1: List[float], v2: List[float]) -> float:
+    """Compute cosine similarity between two float vectors."""
+    if not v1 or not v2 or len(v1) != len(v2):
+        return 0.0
+    dot = sum(a * b for a, b in zip(v1, v2))
+    norm_a = math.sqrt(sum(a * a for a in v1))
+    norm_b = math.sqrt(sum(b * b for b in v2))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def db_save_embedding(
+    user_id: int,
+    text: str,
+    vector: List[float],
+    message_id: Optional[int] = None,
+) -> None:
+    """Save an embedding vector for a message or memory item."""
+    now = time.time()
+    vec_json = json.dumps(vector)
+
+    _in_memory_embeddings[user_id].append({
+        "user_id": user_id,
+        "message_id": message_id,
+        "text": text,
+        "vector": vector,
+        "created_at": now,
+    })
+
+    query = """
+        INSERT INTO message_embeddings (user_id, message_id, text, vector, created_at)
+        VALUES (%s, %s, %s, %s, %s)
+    """
+    _run_sql(query, (user_id, message_id, text, vec_json, now))
+
+
+def db_get_embeddings_for_user(user_id: int, limit: int = 150) -> List[Dict[str, Any]]:
+    """Retrieve saved embeddings for a user to perform vector similarity search."""
+    # Check RAM cache first
+    cached = _in_memory_embeddings.get(user_id)
+    if cached:
+        return cached[-limit:]
+
+    query = """
+        SELECT id, message_id, text, vector, created_at
+        FROM message_embeddings
+        WHERE user_id = %s
+        ORDER BY id DESC
+        LIMIT %s
+    """
+    rows = _run_sql(query, (user_id, limit), fetch="all")
+    results = []
+    if rows:
+        for r in rows:
+            if _USE_POSTGRES:
+                mid, text, vec_raw, ts = r[1], r[2], r[3], r[4]
+            else:
+                mid, text, vec_raw, ts = r["message_id"], r["text"], r["vector"], r["created_at"]
+            try:
+                vec = json.loads(vec_raw) if isinstance(vec_raw, str) else vec_raw
+                results.append({
+                    "user_id": user_id,
+                    "message_id": mid,
+                    "text": text,
+                    "vector": vec,
+                    "created_at": ts,
+                })
+            except Exception as e:
+                logger.debug(f"Failed to parse embedding vector: {e}")
+
+        _in_memory_embeddings[user_id] = list(reversed(results))
+        return results
+
+    return []
+
+
+def db_search_similar_messages(
+    user_id: int,
+    query_vector: List[float],
+    top_k: int = 6,
+    threshold: float = 0.45,
+) -> List[Dict[str, Any]]:
+    """
+    Find top-k most semantically similar messages/memories for a user
+    using cosine similarity on vector embeddings.
+    """
+    embeddings = db_get_embeddings_for_user(user_id, limit=200)
+    if not embeddings:
+        return []
+
+    scored = []
+    for item in embeddings:
+        vec = item.get("vector")
+        if vec:
+            score = cosine_similarity(query_vector, vec)
+            if score >= threshold:
+                scored.append((score, item))
+
+    # Sort descending by similarity score
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [
+        {"score": score, "text": item["text"], "created_at": item["created_at"], "message_id": item.get("message_id")}
+        for score, item in scored[:top_k]
+    ]
+

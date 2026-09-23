@@ -71,6 +71,8 @@ from ai_service import (
     analyze_and_store_ling_memory,
     is_query_about_ling,
     answer_yuke_query_about_ling,
+    analyze_ling_message_holistically,
+    embed_and_save_message_async,
     _user_last_msg_time,
     _RATE_LIMIT_WINDOW,
 )
@@ -848,11 +850,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     _is_burst = (_now - _last) < _RATE_LIMIT_WINDOW
 
     if not _is_burst:
-        asyncio.create_task(extract_and_save_facts(chat_id, user_message, user_id=user_id))
         if role in ("lingling", "girlfriend"):
-            asyncio.create_task(detect_and_report_ling_distress(context.bot, user_message))
-            asyncio.create_task(extract_mood_from_message(chat_id, user_message))
-            asyncio.create_task(analyze_and_store_ling_memory(user_message, user_id))
+            asyncio.create_task(analyze_ling_message_holistically(user_message, user_id, context.bot))
+        elif role in ("yuke", "owner"):
+            asyncio.create_task(extract_and_save_facts(chat_id, user_message, user_id=user_id))
+            asyncio.create_task(embed_and_save_message_async(user_id, user_message, message_id=message_id))
+        else:
+            asyncio.create_task(extract_and_save_facts(chat_id, user_message, user_id=user_id))
+            asyncio.create_task(embed_and_save_message_async(user_id, user_message, message_id=message_id))
 
 
 @authorized_only
