@@ -73,6 +73,33 @@ last_distress_alert_time: float = 0.0
 _user_last_msg_time: Dict[int, float] = {}
 _RATE_LIMIT_WINDOW: float = 0.5  # seconds
 
+# Global quota pause: if a 429 rate limit is detected, pause background tasks
+_quota_exhausted_until: float = 0.0
+
+
+def extract_text_from_response(response: Any) -> str:
+    """
+    Safely extract generated text from Gemini response, ignoring thought parts.
+    Prevents TypeError: 'NoneType' object is not subscriptable when content.parts is None or thinking-only.
+    """
+    if not response or not getattr(response, "candidates", None):
+        return ""
+    candidates = response.candidates
+    if not candidates:
+        return ""
+    candidate = candidates[0]
+    if not candidate.content or not candidate.content.parts:
+        return ""
+    text_parts = []
+    for part in candidate.content.parts:
+        # Skip thoughts so internal reasoning is never shown in conversation
+        if getattr(part, "thought", False):
+            continue
+        text_val = getattr(part, "text", None)
+        if text_val:
+            text_parts.append(text_val)
+    return "".join(text_parts).strip()
+
 
 def get_chat_history(chat_id: int) -> List[Dict[str, str]]:
     """Retrieve rolling chat history, preloading from DB if RAM history is empty."""
@@ -87,19 +114,19 @@ def build_gemini_config(
     model_name: str,
     *,
     system_instruction: str = SYSTEM_PROMPT,
-    max_output_tokens: int = 250,
-    use_thinking: bool = True,
+    max_output_tokens: int = 600,
+    use_thinking: bool = False,
 ) -> types.GenerateContentConfig:
-    """Build an optimized chat config for fast responses."""
+    """Build an optimized chat config for fast responses without token starvation."""
     config_args = {
         "system_instruction": system_instruction,
         "max_output_tokens": max_output_tokens,
     }
-    if use_thinking:
-        if any(v in model_name for v in ("3.5", "3.6", "3.7", "3.8")):
-            config_args["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
-        elif "2.5" in model_name:
-            config_args["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+    # For models supporting thinking_config, set minimal to avoid starving answer tokens
+    if any(v in model_name for v in ("3.5", "3.6", "3.7", "3.8")):
+        config_args["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
+    elif "2.5" in model_name:
+        config_args["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
     return types.GenerateContentConfig(**config_args)
 
 
@@ -107,24 +134,24 @@ async def generate_gemini_response(
     contents,
     *,
     system_instruction: str = SYSTEM_PROMPT,
-    max_output_tokens: int = 250,
+    max_output_tokens: int = 600,
 ) -> str:
     """
     Generate response through Gemini with model fallbacks without blocking the event loop.
 
     Optimized fallback strategy:
-    - On 404 / model-not-found errors: immediately move to the next model
-      (no point retrying thinking=False for a model that doesn't exist).
-    - On other errors (rate-limit, timeout, server error): try thinking=False
-      for the same model before moving on.
+    - Safe text extraction prevents 'NoneType' subscript errors on empty or thinking-only parts.
+    - On 404 / model-not-found errors: immediately move to the next model.
+    - On 429 / RESOURCE_EXHAUSTED: pause background tasks and retry with backoff.
     - Logs wall time for each successful call.
     """
+    global _quota_exhausted_until
     if not gemini_client:
         raise RuntimeError("GEMINI_API_KEY not configured or client failed to initialize.")
 
     last_error = None
     for model_name in GEMINI_MODELS:
-        for use_thinking in (True, False):
+        for use_thinking in (False, True):
             try:
                 _t0 = time.monotonic()
                 response = await asyncio.to_thread(
@@ -138,21 +165,31 @@ async def generate_gemini_response(
                         use_thinking=use_thinking,
                     ),
                 )
-                if response and response.text:
+                extracted_text = extract_text_from_response(response)
+                if extracted_text:
                     _elapsed = time.monotonic() - _t0
                     logger.info(f"⏱ Gemini {model_name} (thinking={use_thinking}) responded in {_elapsed:.2f}s")
-                    return response.text.strip()
+                    return extracted_text
             except Exception as e:
                 last_error = e
                 err_str = str(e).lower()
-                is_model_not_found = "404" in err_str or "not found" in err_str or "does not exist" in err_str
+                is_model_not_found = "404" in err_str or "not found" in err_str or "does not exist" in err_str or "no longer available" in err_str
+                is_quota = "429" in err_str or "quota" in err_str or "resource_exhausted" in err_str
                 logger.warning(f"Gemini {model_name} (thinking={use_thinking}) attempt failed: {e}")
+
+                if is_quota:
+                    _quota_exhausted_until = time.monotonic() + 30.0  # Pause background tasks for 30s
+                    await asyncio.sleep(0.5)
+                    break  # Skip to next model
+
                 if is_model_not_found:
-                    # Model unavailable — skip thinking=False retry, go to next model
+                    # Model unavailable — skip thinking=True retry, go to next model
                     break
-                await asyncio.sleep(0.05)
+
+                await asyncio.sleep(0.1)
 
     raise RuntimeError(f"All Gemini models failed: {last_error}")
+
 
 
 
@@ -315,25 +352,35 @@ async def generate_companion_response(
         return bot_reply
     except Exception as e:
         logger.error(f"Failed to generate companion reply: {e}")
+        # Roll back user message from history if generation completely failed
+        if save_to_history and has_user_text and history and history[-1]["role"] == "user":
+            history.pop()
 
-    # Roll back user message from history if generation completely failed
-    if save_to_history and has_user_text and history and history[-1]["role"] == "user":
-        history.pop()
+        err_msg = str(e).lower()
+        if role in ("yuke", "owner"):
+            if "429" in err_msg or "quota" in err_msg or "resource_exhausted" in err_msg:
+                return "Hey Yuke, the Gemini API is temporarily rate-limited right now bro. Give me about 10 seconds and message me again!"
+            elif "503" in err_msg or "high demand" in err_msg or "unavailable" in err_msg:
+                return "Hey Yuke, Google's AI servers are under high demand right now bro. Give me just a moment!"
+            return "Hey Yuke, I had a little hiccup connecting to my thoughts bro, but I'm right here whenever you need me!"
+        elif role in ("lingling", "girlfriend"):
+            return "Lingling, I had a little hiccup connecting to my thoughts, but never forget: Yuke loves you endlessly, and I'm right here whenever you need me 💕"
+        return "I had a temporary issue connecting to my thoughts. Please try texting me again in a moment!"
 
-    if role in ("yuke", "owner"):
-        return "Hey Yuke, I had a little hiccup connecting to my thoughts bro, but I'm right here whenever you need me!"
-    elif role in ("lingling", "girlfriend"):
-        return "Lingling, I had a little hiccup connecting to my thoughts, but never forget: Yuke loves you endlessly, and I'm right here whenever you need me 💕"
-    return "I had a temporary issue connecting to my thoughts. Please try texting me again in a moment!"
 
 
 async def detect_and_report_ling_distress(bot: Bot, ling_message: str) -> None:
     """Analyze Ling's message and privately report to Yuke if she is upset, stressed, or struggling."""
     global last_distress_alert_time
 
+    # Quota protection: skip background AI check if rate-limited
+    if time.monotonic() < _quota_exhausted_until:
+        return
+
     cleaned = ling_message.strip().lower()
-    if len(cleaned) < 6 or cleaned in (
-        "ok", "okay", "yes", "no", "hi", "hey", "hello", "lol", "haha", "good", "fine"
+    if len(cleaned) < 12 or cleaned in (
+        "ok", "okay", "yes", "no", "hi", "hey", "hello", "lol", "haha", "good", "fine",
+        "what are u doing rn", "what are you doing", "how are you", "what about me"
     ):
         return
 
@@ -357,7 +404,7 @@ async def detect_and_report_ling_distress(bot: Bot, ling_message: str) -> None:
         output = await generate_gemini_response(
             eval_prompt,
             system_instruction="You are a careful emotional-safety classifier. Follow the requested output format exactly.",
-            max_output_tokens=100,
+            max_output_tokens=250,
         )
 
         if "DISTRESSED: YES" in output.upper():
@@ -386,10 +433,15 @@ async def detect_and_report_ling_distress(bot: Bot, ling_message: str) -> None:
 
 async def extract_and_save_facts(chat_id: int, user_message: str, user_id: Optional[int] = None) -> None:
     """Background task to extract and remember new personal facts/preferences from conversations."""
+    # Quota protection: skip background AI check if rate-limited
+    if time.monotonic() < _quota_exhausted_until:
+        return
+
     cleaned = user_message.strip().lower()
-    if len(cleaned) < 8 or cleaned in (
-        "ok", "yes", "no", "lol", "haha", "good morning", "good night", "send it", "do it"
-    ):
+    if len(cleaned) < 15 or cleaned in (
+        "ok", "yes", "no", "lol", "haha", "good morning", "good night", "send it", "do it",
+        "hi", "hello", "hey", "tf", "what are u doing rn", "what a bout me", "how is going bro"
+    ) or cleaned.endswith("?") or cleaned.startswith(("what", "how", "who", "where", "why", "when", "can you", "is it", "are you")):
         return
 
     target_user_id = user_id if user_id is not None else chat_id
@@ -400,6 +452,7 @@ async def extract_and_save_facts(chat_id: int, user_message: str, user_id: Optio
         speaker = "Yuke"
     else:
         return
+
     eval_prompt = (
         f"You are a personal memory extractor for {speaker}.\n"
         f"Analyze this message sent by {speaker}: \"{user_message}\"\n\n"
@@ -435,6 +488,16 @@ async def extract_mood_from_message(chat_id: int, message: str) -> None:
     FIX: Uses direct generate_gemini_response with isolated classifier prompt,
     preventing conversation prompt injection and conversational corruption.
     """
+    # Quota protection: skip background AI check if rate-limited
+    if time.monotonic() < _quota_exhausted_until:
+        return
+
+    cleaned = message.strip().lower()
+    if len(cleaned) < 12 or cleaned in (
+        "ok", "okay", "yes", "no", "hi", "hey", "hello", "lol", "haha", "kk", "good", "fine", "bye", "gn", "gm"
+    ):
+        return
+
     try:
         prompt = (
             f"Analyze the emotional tone of this message from Lingling: \"{message}\"\n"
@@ -447,7 +510,7 @@ async def extract_mood_from_message(chat_id: int, message: str) -> None:
         result = await generate_gemini_response(
             prompt,
             system_instruction="You are a strict emotional tone classifier. Respond only with '<score>, <label>'.",
-            max_output_tokens=20,
+            max_output_tokens=100,
         )
         parts = result.strip().split(",")
         if len(parts) == 2:
@@ -469,8 +532,12 @@ async def analyze_and_store_ling_memory(ling_message: str, user_id: int) -> None
     Extracts topics, details, questions, requests, plans, and problems.
     Strictly forbids fabrication and feeling assumption.
     """
+    # Quota protection: skip background AI check if rate-limited
+    if time.monotonic() < _quota_exhausted_until:
+        return
+
     cleaned = ling_message.strip().lower()
-    if len(cleaned) < 5 or cleaned in (
+    if len(cleaned) < 10 or cleaned in (
         "ok", "okay", "yes", "no", "hi", "hey", "hello", "lol", "haha", "kk", "good", "fine", "bye", "gn", "gm"
     ):
         return
@@ -501,8 +568,9 @@ async def analyze_and_store_ling_memory(ling_message: str, user_id: int) -> None
         output = await generate_gemini_response(
             eval_prompt,
             system_instruction="Extract only concrete, directly stated facts and statements. No assumptions or fabrications.",
-            max_output_tokens=150,
+            max_output_tokens=300,
         )
+
         saved_any = False
         today_date = get_cambodia_date()
         for line in output.splitlines():

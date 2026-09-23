@@ -15,8 +15,9 @@ load_dotenv()
 # ──────────────────────────────────────────────
 # Core API & Service Settings
 # ──────────────────────────────────────────────
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip().strip("'\"")
+_raw_gemini_key = os.getenv("GEMINI_API_KEY")
+GEMINI_API_KEY = _raw_gemini_key.strip().strip("'\"") if _raw_gemini_key else None
 DATABASE_URL = os.getenv("DATABASE_URL")
 PORT = int(os.getenv("PORT", "8080"))
 LOCAL_RUN = os.getenv("LOCAL_RUN", "false").lower() in ("true", "1", "yes")
@@ -24,17 +25,16 @@ WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
 
 # ──────────────────────────────────────────────
 # Gemini AI Models
-# Primary model defaults to gemini-2.5-flash for speed & quality
-# Fallback models are tried in sequence if errors occur
+# Highly available, low-latency models with verified 200 OK status
 # ──────────────────────────────────────────────
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+GEMINI_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-flash-lite-latest").strip().strip("'\"")
 GEMINI_MODELS = tuple(dict.fromkeys((
     GEMINI_MODEL,
+    "gemini-flash-lite-latest",
     "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-3.7-flash",
-    "gemini-3.8-flash",
-    "gemini-flash-latest",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
 )))
 
 # ──────────────────────────────────────────────
