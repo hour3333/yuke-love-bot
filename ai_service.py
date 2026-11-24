@@ -121,7 +121,7 @@ def build_gemini_config(
     model_name: str,
     *,
     system_instruction: str = SYSTEM_PROMPT,
-    max_output_tokens: int = 1200,
+    max_output_tokens: int = 2048,
     thinking_level: str = "low",
     use_thinking: bool = True,
 ) -> types.GenerateContentConfig:
@@ -144,7 +144,7 @@ async def generate_gemini_response(
     contents,
     *,
     system_instruction: str = SYSTEM_PROMPT,
-    max_output_tokens: int = 1200,
+    max_output_tokens: int = 2048,
     thinking_level: str = "low",
 ) -> str:
     """
@@ -333,6 +333,9 @@ async def generate_companion_response(
             fetch_tasks.append(asyncio.sleep(0, result=[]))
 
         results = await asyncio.gather(*fetch_tasks, return_exceptions=True)
+        for _r in results:
+            if isinstance(_r, Exception):
+                logger.warning(f"Memory context fetch component failed: {_r}")
         learned_facts = results[0] if isinstance(results[0], list) else []
         recent_memories = results[1] if isinstance(results[1], list) else []
         recent_summaries = results[2] if isinstance(results[2], list) else []
@@ -415,7 +418,7 @@ async def generate_companion_response(
         bot_reply = await generate_gemini_response(
             contents,
             system_instruction=system_instruction,
-            max_output_tokens=1200,
+            max_output_tokens=2048,
             thinking_level="low",
         )
 
@@ -512,7 +515,7 @@ Output strictly valid JSON with this exact structure:
         raw_output = await generate_gemini_response(
             prompt,
             system_instruction="You are a strict contextual analyzer. Respond with valid JSON only.",
-            max_output_tokens=600,
+            max_output_tokens=2048,
             thinking_level="low",
         )
 
@@ -523,7 +526,12 @@ Output strictly valid JSON with this exact structure:
         elif "```" in json_str:
             json_str = json_str.split("```", 1)[1].split("```", 1)[0].strip()
 
-        data = json.loads(json_str)
+        try:
+            data = json.loads(json_str)
+        except (ValueError, TypeError):
+            logger.warning("Holistic analysis returned invalid JSON; falling back to distress detector")
+            await detect_and_report_ling_distress(bot, ling_message)
+            return
 
         # 1. Log mood
         emo = data.get("emotional_state") or {}
@@ -543,12 +551,15 @@ Output strictly valid JSON with this exact structure:
                 f"🔍 <b>What's up:</b> {escape(summary)}\n\n"
                 f"💡 She seems stressed or upset. Might be a great time to call or comfort her 💕"
             )
-            await bot.send_message(
-                chat_id=OWNER_USER_ID,
-                text=alert_msg,
-                parse_mode="HTML",
-            )
-            logger.info(f"Reported Ling's distress to Yuke: {summary}")
+            try:
+                await bot.send_message(
+                    chat_id=OWNER_USER_ID,
+                    text=alert_msg,
+                    parse_mode="HTML",
+                )
+                logger.info(f"Reported Ling's distress to Yuke: {summary}")
+            except Exception as send_err:
+                logger.warning(f"Failed to send distress alert: {send_err}")
 
         # 3. Save facts
         for f in data.get("facts") or []:
@@ -570,13 +581,13 @@ Output strictly valid JSON with this exact structure:
             current_profile = db_get_user_profile(user_id)
             for k in ("favorite_things", "ongoing_topics", "recurring_concerns"):
                 new_vals = prof_updates.get(k) or []
-                existing = current_profile.get(k) or []
+                if isinstance(new_vals, str):
+                    new_vals = [new_vals]
+                new_vals = [v.strip() for v in new_vals if isinstance(v, str) and v.strip()] if isinstance(new_vals, list) else []
+                existing = [v for v in (current_profile.get(k) or []) if isinstance(v, str)]
                 merged = list(dict.fromkeys(existing + [v for v in new_vals if v and v not in existing]))
                 current_profile[k] = merged[-15:]
             db_save_user_profile(user_id, current_profile)
-
-        # 6. Save embedding vector for semantic search
-        await embed_and_save_message_async(user_id, ling_message)
 
     except Exception as e:
         logger.warning(f"Holistic message analysis skipped or failed: {e}")
@@ -1004,7 +1015,7 @@ REASONING INSTRUCTIONS:
         reply = await generate_gemini_response(
             query_prompt,
             system_instruction="Strictly grounded question-answering assistant. Multi-step reasoning with zero hallucinations.",
-            max_output_tokens=600,
+            max_output_tokens=2048,
             thinking_level="medium",
         )
         reply = validate_and_sanitize_response(reply, "yuke")

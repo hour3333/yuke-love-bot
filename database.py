@@ -17,6 +17,7 @@ import os
 import time
 import json
 import math
+import threading
 import sqlite3
 import logging
 import contextlib
@@ -27,7 +28,7 @@ import psycopg2
 import psycopg2.extras
 import psycopg2.pool
 
-from config import DATABASE_URL, SQLITE_DB_PATH, get_cambodia_date
+from config import DATABASE_URL, DB_SSLMODE, SQLITE_DB_PATH, get_cambodia_date
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,9 @@ _USE_POSTGRES: bool = bool(DATABASE_URL and DATABASE_URL.strip())
 
 # ── PostgreSQL connection pool (lazy-initialised in init_db) ──────────────
 _pg_pool: Optional[psycopg2.pool.ThreadedConnectionPool] = None
+_PG_MAX_CONN = 10
+# getconn() raises immediately when the pool is exhausted; this makes threads wait instead.
+_pg_sema = threading.BoundedSemaphore(_PG_MAX_CONN)
 
 # ── Fast in-memory caches (instant 0ms reads) ─────────────────────────────
 _facts_cache: Dict[int, List[str]] = defaultdict(list)
@@ -79,7 +83,7 @@ def _db_connection():
     if _USE_POSTGRES:
         if _pg_pool is None:
             # Pool not yet created (rare: init_db() wasn't called yet)
-            conn = psycopg2.connect(DATABASE_URL, sslmode="require", connect_timeout=5)
+            conn = psycopg2.connect(DATABASE_URL, sslmode=DB_SSLMODE, connect_timeout=5)
             try:
                 yield conn
                 conn.commit()
@@ -91,16 +95,21 @@ def _db_connection():
                 with contextlib.suppress(Exception):
                     conn.close()
         else:
-            conn = _pg_pool.getconn()
+            if not _pg_sema.acquire(timeout=30):
+                raise RuntimeError("Timed out waiting for a database connection")
             try:
-                yield conn
-                conn.commit()
-            except Exception:
-                with contextlib.suppress(Exception):
-                    conn.rollback()
-                raise
+                conn = _pg_pool.getconn()
+                try:
+                    yield conn
+                    conn.commit()
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        conn.rollback()
+                    raise
+                finally:
+                    _pg_pool.putconn(conn)
             finally:
-                _pg_pool.putconn(conn)
+                _pg_sema.release()
     else:
         conn = _get_sqlite_conn()
         try:
@@ -115,7 +124,7 @@ def _db_connection():
                 conn.close()
 
 
-def _run_sql(query: str, params: tuple = (), fetch: str = "none") -> Any:
+def _run_sql(query: str, params: tuple = (), fetch: str = "none", raise_on_error: bool = False) -> Any:
     """
     Execute SQL query safely across either PostgreSQL or SQLite.
     Automatically converts %s placeholders to ? for SQLite.
@@ -150,6 +159,8 @@ def _run_sql(query: str, params: tuple = (), fetch: str = "none") -> Any:
             return result
     except Exception as e:
         logger.error(f"Database error ({time.monotonic() - _t0:.3f}s): {e}")
+        if raise_on_error:
+            raise
         return None
 
 
@@ -164,12 +175,12 @@ def init_db() -> None:
         try:
             _pg_pool = psycopg2.pool.ThreadedConnectionPool(
                 minconn=2,
-                maxconn=5,
+                maxconn=_PG_MAX_CONN,
                 dsn=DATABASE_URL,
-                sslmode="require",
+                sslmode=DB_SSLMODE,
                 connect_timeout=5,
             )
-            logger.info("🔌 PostgreSQL connection pool created (2–5 connections)")
+            logger.info(f"🔌 PostgreSQL connection pool created (2–{_PG_MAX_CONN} connections)")
         except Exception as pool_err:
             logger.error(f"Failed to create PG connection pool: {pool_err}")
             _pg_pool = None  # Fall through to fallback per-call connect in _db_connection()
@@ -298,6 +309,18 @@ def init_db() -> None:
                 """
             )
 
+            # 10. Reminders Table (Yuke-scheduled notifications for Ling)
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS reminders (
+                    id TEXT PRIMARY KEY,
+                    text TEXT NOT NULL,
+                    remind_at {real_type} NOT NULL,
+                    sent INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
+
             # ── Performance indexes (safe: CREATE INDEX IF NOT EXISTS) ────
             index_stmts = [
                 # messages: most-read queries filter by chat_id + created_at or date_str
@@ -340,6 +363,7 @@ def init_db() -> None:
 
         backend_name = "PostgreSQL cloud DB" if _USE_POSTGRES else f"local SQLite DB ({SQLITE_DB_PATH})"
         logger.info(f"Database initialized successfully with {backend_name} ✅")
+        db_prune_old_embeddings()
     except Exception as e:
         logger.error(f"Failed to init database: {e}")
 
@@ -724,7 +748,12 @@ def db_save_fact(chat_id: int, fact: str, category: str = "general") -> bool:
         VALUES (%s, %s, %s, %s)
         ON CONFLICT (chat_id, fact) DO NOTHING
     """
-    res = _run_sql(query, (chat_id, fact_clean, category, time.time()), fetch="rowcount")
+    try:
+        res = _run_sql(query, (chat_id, fact_clean, category, time.time()), fetch="rowcount", raise_on_error=True)
+    except Exception as e:
+        # DB failure is not the same as "duplicate": the fact stays in the RAM cache only.
+        logger.warning(f"Fact kept in memory only (DB write failed): {e}")
+        return False
     return bool(res and res > 0)
 
 
@@ -860,6 +889,7 @@ def db_save_embedding(
     now = time.time()
     vec_json = json.dumps(vector)
 
+    _ensure_embeddings_loaded(user_id)
     _in_memory_embeddings[user_id].append({
         "user_id": user_id,
         "message_id": message_id,
@@ -867,6 +897,8 @@ def db_save_embedding(
         "vector": vector,
         "created_at": now,
     })
+    if len(_in_memory_embeddings[user_id]) > _MAX_CACHED_EMBEDDINGS:
+        del _in_memory_embeddings[user_id][:-_MAX_CACHED_EMBEDDINGS]
 
     query = """
         INSERT INTO message_embeddings (user_id, message_id, text, vector, created_at)
@@ -875,13 +907,15 @@ def db_save_embedding(
     _run_sql(query, (user_id, message_id, text, vec_json, now))
 
 
-def db_get_embeddings_for_user(user_id: int, limit: int = 150) -> List[Dict[str, Any]]:
-    """Retrieve saved embeddings for a user to perform vector similarity search."""
-    # Check RAM cache first
-    cached = _in_memory_embeddings.get(user_id)
-    if cached:
-        return cached[-limit:]
+_MAX_CACHED_EMBEDDINGS = 300
+_embeddings_loaded: set = set()
 
+
+def _ensure_embeddings_loaded(user_id: int) -> None:
+    """Load persisted embeddings into the RAM cache once per user (before any append)."""
+    if user_id in _embeddings_loaded:
+        return
+    _embeddings_loaded.add(user_id)
     query = """
         SELECT id, message_id, text, vector, created_at
         FROM message_embeddings
@@ -889,30 +923,59 @@ def db_get_embeddings_for_user(user_id: int, limit: int = 150) -> List[Dict[str,
         ORDER BY id DESC
         LIMIT %s
     """
-    rows = _run_sql(query, (user_id, limit), fetch="all")
-    results = []
-    if rows:
-        for r in rows:
-            if _USE_POSTGRES:
-                mid, text, vec_raw, ts = r[1], r[2], r[3], r[4]
-            else:
-                mid, text, vec_raw, ts = r["message_id"], r["text"], r["vector"], r["created_at"]
-            try:
-                vec = json.loads(vec_raw) if isinstance(vec_raw, str) else vec_raw
-                results.append({
-                    "user_id": user_id,
-                    "message_id": mid,
-                    "text": text,
-                    "vector": vec,
-                    "created_at": ts,
-                })
-            except Exception as e:
-                logger.debug(f"Failed to parse embedding vector: {e}")
+    rows = _run_sql(query, (user_id, _MAX_CACHED_EMBEDDINGS), fetch="all")
+    loaded = []
+    for r in rows or []:
+        if _USE_POSTGRES:
+            mid, text, vec_raw, ts = r[1], r[2], r[3], r[4]
+        else:
+            mid, text, vec_raw, ts = r["message_id"], r["text"], r["vector"], r["created_at"]
+        try:
+            vec = json.loads(vec_raw) if isinstance(vec_raw, str) else vec_raw
+            loaded.append({"user_id": user_id, "message_id": mid, "text": text, "vector": vec, "created_at": ts})
+        except Exception as e:
+            logger.debug(f"Failed to parse embedding vector: {e}")
+    # DB rows are newest-first; cache is oldest-first. Keep any entries already appended.
+    _in_memory_embeddings[user_id] = list(reversed(loaded)) + _in_memory_embeddings.get(user_id, [])
 
-        _in_memory_embeddings[user_id] = list(reversed(results))
-        return results
 
-    return []
+def db_add_reminder(reminder_id: str, text: str, remind_at: float) -> bool:
+    """Persist a reminder. Returns False if the DB write failed."""
+    try:
+        _run_sql(
+            "INSERT INTO reminders (id, text, remind_at, sent) VALUES (%s, %s, %s, 0)",
+            (reminder_id, text, remind_at),
+            raise_on_error=True,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def db_get_pending_reminders() -> List[Dict[str, Any]]:
+    """Return reminders that have not been delivered yet."""
+    rows = _run_sql("SELECT id, text, remind_at FROM reminders WHERE sent = 0", fetch="all") or []
+    return [
+        {"id": r[0], "text": r[1], "remind_at": r[2]} if not isinstance(r, dict)
+        else {"id": r["id"], "text": r["text"], "remind_at": r["remind_at"]}
+        for r in rows
+    ]
+
+
+def db_mark_reminder_sent(reminder_id: str) -> None:
+    _run_sql("UPDATE reminders SET sent = 1 WHERE id = %s", (reminder_id,))
+
+
+def db_prune_old_embeddings(days: int = 90) -> None:
+    """Delete embeddings older than `days` to keep the table and scans small."""
+    cutoff = time.time() - days * 86400
+    _run_sql("DELETE FROM message_embeddings WHERE created_at < %s", (cutoff,))
+
+
+def db_get_embeddings_for_user(user_id: int, limit: int = 150) -> List[Dict[str, Any]]:
+    """Retrieve saved embeddings for a user to perform vector similarity search."""
+    _ensure_embeddings_loaded(user_id)
+    return _in_memory_embeddings.get(user_id, [])[-limit:]
 
 
 def db_search_similar_messages(

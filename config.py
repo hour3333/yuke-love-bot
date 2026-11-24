@@ -19,6 +19,7 @@ TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip().strip("'\""
 _raw_gemini_key = os.getenv("GEMINI_API_KEY")
 GEMINI_API_KEY = _raw_gemini_key.strip().strip("'\"") if _raw_gemini_key else None
 DATABASE_URL = os.getenv("DATABASE_URL")
+DB_SSLMODE = os.getenv("DB_SSLMODE", "require")
 PORT = int(os.getenv("PORT", "8080"))
 LOCAL_RUN = os.getenv("LOCAL_RUN", "false").lower() in ("true", "1", "yes")
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")

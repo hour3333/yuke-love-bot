@@ -8,12 +8,11 @@ scheduled milestones, and health check web server.
 Enforces strict user identity based on Telegram user_id.
 """
 
-import os
 import re
-import time
+import uuid
 import asyncio
 import logging
-from datetime import date
+from datetime import date, datetime, timedelta
 from functools import wraps
 from html import escape
 
@@ -53,6 +52,9 @@ from config import (
 )
 from database import (
     init_db,
+    db_add_reminder,
+    db_get_pending_reminders,
+    db_mark_reminder_sent,
     db_clear_user_history,
     db_get_facts,
     db_get_mood_summary,
@@ -66,14 +68,10 @@ from ai_service import (
     validate_and_sanitize_response,
     detect_and_report_ling_distress,
     extract_and_save_facts,
-    extract_mood_from_message,
     create_and_send_pdf,
-    analyze_and_store_ling_memory,
     is_query_about_ling,
     answer_yuke_query_about_ling,
     analyze_ling_message_holistically,
-    embed_and_save_message_async,
-    _user_last_msg_time,
     _RATE_LIMIT_WINDOW,
 )
 
@@ -396,6 +394,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "Owner Commands:\n"
             "/report — Status & mood report on Ling 📊\n"
             "/miss — Send 'I miss you' to Ling 💕\n"
+            "/remind — Schedule a reminder for Ling ⏰\n"
             "/memory — Revisit a special memory 📖\n"
             "/website — View anniversary website 🌐\n"
             "/clear — Fresh conversation start 🔄\n"
@@ -485,6 +484,67 @@ async def miss_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await update.effective_message.reply_text("omg something went wrong, try again 😅")
     else:
         await update.effective_message.reply_text("Sorry, this is a private bot. ❤️")
+
+
+def _parse_remind_args(args: list) -> tuple:
+    """Parse '[YYYY-MM-DD] HH:MM text...' (Cambodia time) -> (aware datetime, text). Raises ValueError."""
+    now = datetime.now(TIMEZONE)
+    if args and re.fullmatch(r"\d{4}-\d{2}-\d{2}", args[0]):
+        if len(args) < 3:
+            raise ValueError
+        day = datetime.strptime(args[0], "%Y-%m-%d")
+        hh, mm = map(int, args[1].split(":"))
+        when = TIMEZONE.localize(day.replace(hour=hh, minute=mm))
+        text = " ".join(args[2:])
+    else:
+        if len(args) < 2:
+            raise ValueError
+        hh, mm = map(int, args[0].split(":"))
+        when = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if when <= now:
+            when += timedelta(days=1)
+        text = " ".join(args[1:])
+    if when <= now or not text.strip():
+        raise ValueError
+    return when, text.strip()
+
+
+async def send_reminder(bot, reminder_id: str, text: str) -> None:
+    """Deliver a scheduled reminder to Ling and tell Yuke it went out."""
+    try:
+        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=f"🔔 Reminder from Yuke 💕\n\n{text}")
+        db_mark_reminder_sent(reminder_id)
+        await bot.send_message(chat_id=OWNER_USER_ID, text=f"✅ Reminder delivered to Ling: {text}")
+    except Exception as e:
+        logger.error(f"Failed to deliver reminder {reminder_id}: {e}")
+
+
+@authorized_only
+async def remind_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/remind [YYYY-MM-DD] HH:MM text — Yuke schedules a notification to Ling (Cambodia time)."""
+    if get_user_role(update.effective_user.id) not in ("yuke", "owner"):
+        await update.effective_message.reply_text("Only Yuke can set reminders for Ling 💕")
+        return
+    try:
+        when, text = _parse_remind_args(context.args or [])
+    except ValueError:
+        await update.effective_message.reply_text(
+            "Usage: /remind HH:MM message\nor: /remind YYYY-MM-DD HH:MM message\n(Cambodia time)\n"
+            "Example: /remind 18:30 Don't forget to eat dinner 🍜"
+        )
+        return
+
+    reminder_id = uuid.uuid4().hex
+    if not db_add_reminder(reminder_id, text, when.timestamp()):
+        await update.effective_message.reply_text("couldn't save the reminder, try again 😅")
+        return
+    context.application.bot_data["scheduler"].add_job(
+        send_reminder, trigger="date", run_date=when,
+        args=[context.bot, reminder_id, text], id=f"reminder_{reminder_id}",
+    )
+    await update.effective_message.reply_text(
+        f"⏰ Okay! I'll notify Ling at {when.strftime('%Y-%m-%d %H:%M')} (Cambodia):\n\"{text}\""
+    )
 
 
 @authorized_only
@@ -663,6 +723,25 @@ async def website_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 # ──────────────────────────────────────────────
 # Message & Media Handlers
 # ──────────────────────────────────────────────
+_pending_bg: dict = {}
+
+
+async def _flush_background_analysis(user_id: int, chat_id: int, role: str, bot) -> None:
+    """Wait briefly for rapid follow-up messages, then analyse them as a single batch."""
+    await asyncio.sleep(_RATE_LIMIT_WINDOW)
+    texts = _pending_bg.pop(user_id, [])
+    if not texts:
+        return
+    combined = "\n".join(texts)
+    try:
+        if role in ("lingling", "girlfriend"):
+            await analyze_ling_message_holistically(combined, user_id, bot)
+        else:
+            await extract_and_save_facts(chat_id, combined, user_id=user_id)
+    except Exception as e:
+        logger.warning(f"Background analysis failed: {e}")
+
+
 @authorized_only
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle incoming text conversation with verified user identity."""
@@ -842,22 +921,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await update.effective_message.reply_text(response)
 
     # ── Background Tasks: Facts Extraction, Mood Monitoring & Memory Analysis ──
-    # Rate-limited: if user sent messages < 0.5 s apart, skip background tasks for that burst
-    # to prevent task fan-out on rapid-fire messages.
-    _now = time.monotonic()
-    _last = _user_last_msg_time.get(user_id, 0.0)
-    _user_last_msg_time[user_id] = _now
-    _is_burst = (_now - _last) < _RATE_LIMIT_WINDOW
-
-    if not _is_burst:
-        if role in ("lingling", "girlfriend"):
-            asyncio.create_task(analyze_ling_message_holistically(user_message, user_id, context.bot))
-        elif role in ("yuke", "owner"):
-            asyncio.create_task(extract_and_save_facts(chat_id, user_message, user_id=user_id))
-            asyncio.create_task(embed_and_save_message_async(user_id, user_message, message_id=message_id))
-        else:
-            asyncio.create_task(extract_and_save_facts(chat_id, user_message, user_id=user_id))
-            asyncio.create_task(embed_and_save_message_async(user_id, user_message, message_id=message_id))
+    # Rapid-fire messages are batched: texts arriving within the window are analysed together
+    # as one task, so nothing (e.g. a distress message) is dropped.
+    _buf = _pending_bg.setdefault(user_id, [])
+    _buf.append(user_message)
+    if len(_buf) == 1:
+        asyncio.create_task(_flush_background_analysis(user_id, chat_id, role, context.bot))
 
 
 @authorized_only
@@ -1067,6 +1136,7 @@ def main() -> None:
             ("miss",        "Send 'I miss you' to the other person 💕"),
             ("callyuke",    "Tell Yuke you want a call 📞 (Ling only)"),
             ("report",      "Get a mood report on Ling 📊 (Yuke only)"),
+            ("remind",      "Schedule a reminder for Ling ⏰ (Yuke only)"),
             ("pdf",         "Export notes or solution as PDF 📄"),
             ("yuke",        "Hear something sweet about Yuke"),
             ("cheer",       "Need a pick-me-up ✨"),
@@ -1172,6 +1242,17 @@ def main() -> None:
             replace_existing=True,
         )
 
+        application.bot_data["scheduler"] = scheduler
+
+        # Re-schedule reminders that were saved before a restart (overdue ones go out shortly)
+        for r in db_get_pending_reminders():
+            run_at = max(datetime.fromtimestamp(r["remind_at"], TIMEZONE), datetime.now(TIMEZONE) + timedelta(seconds=5))
+            scheduler.add_job(
+                send_reminder, trigger="date", run_date=run_at,
+                args=[application.bot, r["id"], r["text"]], id=f"reminder_{r['id']}",
+                replace_existing=True,
+            )
+
         scheduler.start()
         logger.info(
             "⏰ Scheduler running:\n"
@@ -1221,6 +1302,7 @@ def main() -> None:
     app.add_handler(CommandHandler("callyuke", call_yuke_command))
     app.add_handler(CommandHandler("report", ling_report_command))
     app.add_handler(CommandHandler("ling", ling_report_command))
+    app.add_handler(CommandHandler("remind", remind_command))
     app.add_handler(CommandHandler("pdf", pdf_command))
     app.add_handler(CommandHandler("yuke", yuke_reminder))
     app.add_handler(CommandHandler("cheer", cheer_me_up))

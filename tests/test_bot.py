@@ -731,3 +731,20 @@ def test_analyze_ling_message_holistically():
 
 
 
+
+
+def test_reminders_persistence_and_parsing():
+    import uuid
+    import bot
+    when, text = bot._parse_remind_args(["23:59", "drink", "water"])
+    assert text == "drink water" and when.tzinfo is not None
+    with pytest.raises(ValueError):
+        bot._parse_remind_args(["2000-01-01", "10:00", "past"])
+    with pytest.raises(ValueError):
+        bot._parse_remind_args(["10:00"])
+
+    rid = uuid.uuid4().hex
+    assert database.db_add_reminder(rid, "eat dinner", time.time() + 60)
+    assert any(r["id"] == rid for r in database.db_get_pending_reminders())
+    database.db_mark_reminder_sent(rid)
+    assert not any(r["id"] == rid for r in database.db_get_pending_reminders())
