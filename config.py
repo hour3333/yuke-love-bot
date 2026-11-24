@@ -5,7 +5,6 @@ Contains environment variables, constants, user IDs, and system prompts.
 
 import os
 from datetime import datetime
-from pathlib import Path
 import pytz
 from dotenv import load_dotenv
 
@@ -18,9 +17,14 @@ load_dotenv()
 TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip().strip("'\"")
 _raw_gemini_key = os.getenv("GEMINI_API_KEY")
 GEMINI_API_KEY = _raw_gemini_key.strip().strip("'\"") if _raw_gemini_key else None
-DATABASE_URL = os.getenv("DATABASE_URL")
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip() or None
 DB_SSLMODE = os.getenv("DB_SSLMODE", "require")
-PORT = int(os.getenv("PORT", "8080"))
+try:
+    PORT = int(os.getenv("PORT", "8080"))
+except ValueError:
+    raise ValueError("PORT must be a numeric TCP port") from None
+if not 1 <= PORT <= 65535:
+    raise ValueError("PORT must be between 1 and 65535")
 LOCAL_RUN = os.getenv("LOCAL_RUN", "false").lower() in ("true", "1", "yes")
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
 
@@ -42,8 +46,19 @@ GEMINI_MODELS = tuple(dict.fromkeys((
 # User & Authorization Configuration
 # Explicit Telegram user_ids loaded from environment with safe fallbacks
 # ──────────────────────────────────────────────
-OWNER_USER_ID = int(os.getenv("OWNER_USER_ID", os.getenv("YUKE_CHAT_ID", "5350669125")))
-GIRLFRIEND_USER_ID = int(os.getenv("GIRLFRIEND_USER_ID", os.getenv("LING_CHAT_ID", "1249877933")))
+def _configured_user_id(primary_name: str, legacy_name: str, default: str) -> int:
+    raw_value = os.getenv(primary_name) or os.getenv(legacy_name) or default
+    try:
+        user_id = int(raw_value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{primary_name} must be a numeric Telegram user ID") from None
+    if user_id <= 0:
+        raise ValueError(f"{primary_name} must be a positive Telegram user ID")
+    return user_id
+
+
+OWNER_USER_ID = _configured_user_id("OWNER_USER_ID", "YUKE_CHAT_ID", "5350669125")
+GIRLFRIEND_USER_ID = _configured_user_id("GIRLFRIEND_USER_ID", "LING_CHAT_ID", "1249877933")
 
 # Backward-compatibility aliases
 YUKE_CHAT_ID = OWNER_USER_ID
@@ -82,8 +97,30 @@ def format_cambodia_time(timestamp: float | None = None) -> str:
     return dt.strftime("%Y-%m-%d %I:%M %p")
 
 
-# History & Rate Limiting
-MAX_HISTORY_MESSAGES = 30
+# History & Memory Context
+def _bounded_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = os.getenv(name, str(default))
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a numeric integer") from None
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}")
+    return value
+
+
+MAX_HISTORY_MESSAGES = _bounded_int("MAX_HISTORY_MESSAGES", 30, 10, 50)
+MAX_HISTORY_CONTEXT_TOKENS = _bounded_int("MAX_HISTORY_CONTEXT_TOKENS", 3000, 500, 8000)
+MEMORY_CONTEXT_MAX_TOKENS = _bounded_int("MEMORY_CONTEXT_MAX_TOKENS", 1400, 200, 4000)
+MEMORY_CONSOLIDATION_THRESHOLD = _bounded_int("MEMORY_CONSOLIDATION_THRESHOLD", 25, 10, 100)
+SEMANTIC_SEARCH_CANDIDATE_LIMIT = _bounded_int("SEMANTIC_SEARCH_CANDIDATE_LIMIT", 5000, 100, 10000)
+MEMORY_DEBUG_SCORES = os.getenv("MEMORY_DEBUG_SCORES", "false").lower() in ("true", "1", "yes")
+try:
+    MEMORY_IMPORTANCE_THRESHOLD = float(os.getenv("MEMORY_IMPORTANCE_THRESHOLD", "0.55"))
+except ValueError:
+    raise ValueError("MEMORY_IMPORTANCE_THRESHOLD must be between 0 and 1") from None
+if not 0.0 <= MEMORY_IMPORTANCE_THRESHOLD <= 1.0:
+    raise ValueError("MEMORY_IMPORTANCE_THRESHOLD must be between 0 and 1")
 DISTRESS_ALERT_COOLDOWN = 600  # 10 minutes between alerts
 
 # PDF & Font Configuration
@@ -92,7 +129,12 @@ FONT_FILE = os.path.join(FONT_DIR, "DejaVuSans.ttf")
 FONT_URL = "https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans.ttf"
 
 # SQLite Local Database (for persistent offline/local storage when DATABASE_URL is unset)
-SQLITE_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "bot_memory.db")
+_default_sqlite_db_path = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "data", "bot_memory.db"
+)
+SQLITE_DB_PATH = os.path.abspath(
+    os.path.expanduser((os.getenv("SQLITE_DB_PATH") or "").strip() or _default_sqlite_db_path)
+)
 
 # Important Dates
 RELATIONSHIP_START_YEAR = 2025

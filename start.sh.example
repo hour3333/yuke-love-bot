@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
-# Copy to start.sh or run the bot directly after exporting both variables.
+# Copy to start.sh or run directly; credentials may be in .env or exported.
 
 set -euo pipefail
 
 BOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-: "${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN before starting the bot}"
-: "${GEMINI_API_KEY:?Set GEMINI_API_KEY before starting the bot}"
-
 cd "$BOT_DIR"
+
+# Load local settings before checking required credentials.
+if [[ -f ".env" ]]; then
+    set -a
+    . ./.env
+    set +a
+fi
+
+: "${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env or the environment}"
+: "${GEMINI_API_KEY:?Set GEMINI_API_KEY in .env or the environment}"
 PYTHON="python3"
 [[ -x "venv/bin/python" ]] && PYTHON="venv/bin/python"
 exec "$PYTHON" bot.py

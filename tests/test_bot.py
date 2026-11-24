@@ -1,22 +1,70 @@
 """
 Unit tests for Yuke's Love Bot (@rlsyukelinglingbot).
-Verifies configuration, database fallbacks, memory clearing,
-regex patterns, and milestone calculations.
+Verifies configuration, persistent storage, private-chat access,
+memory clearing, logging, regex patterns, and milestone calculations.
 """
 
 import os
 import re
+import sqlite3
+import sys
 import time
+from contextlib import contextmanager
 from datetime import date
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 import pytest
 
-# Ensure environment variables exist for tests
-os.environ.setdefault("TELEGRAM_BOT_TOKEN", "123456:TEST_TOKEN")
-os.environ.setdefault("GEMINI_API_KEY", "test_gemini_key")
+# Force test-only credentials and disable PostgreSQL before application imports.
+os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TEST_TOKEN"
+os.environ["GEMINI_API_KEY"] = ""
+os.environ["DATABASE_URL"] = ""
+os.environ["OWNER_USER_ID"] = "5350669125"
+os.environ["GIRLFRIEND_USER_ID"] = "1249877933"
 
 import config
 import database
 import ai_service
+
+
+@pytest.fixture(autouse=True)
+def isolated_database(monkeypatch, tmp_path):
+    """Give every test a fresh temporary SQLite database and no live AI client."""
+    monkeypatch.setattr(database, "_USE_POSTGRES", False)
+    monkeypatch.setattr(database, "_pg_pool", None)
+    monkeypatch.setattr(database, "SQLITE_DB_PATH", str(tmp_path / "test-bot.db"))
+    monkeypatch.setattr(ai_service, "gemini_client", None)
+    for cache_name in (
+        "_facts_cache",
+        "_in_memory_messages",
+        "_in_memory_moods",
+        "_in_memory_memories",
+        "_in_memory_summaries",
+        "_in_memory_profiles",
+        "_in_memory_profile_updated_at",
+        "_in_memory_embeddings",
+        "_user_last_seen",
+    ):
+        getattr(database, cache_name).clear()
+    ai_service.chat_histories.clear()
+    ai_service._chat_history_clear_cutoffs.clear()
+    ai_service._chat_history_generations.clear()
+    ai_service._user_last_msg_time.clear()
+    database.init_db()
+
+
+def _mock_update(user_id, chat_type="private", chat_id=None):
+    from unittest.mock import AsyncMock, MagicMock
+
+    update = MagicMock()
+    update.effective_user.id = user_id
+    update.effective_user.full_name = "Test User"
+    update.effective_user.username = "test_user"
+    update.effective_chat.id = chat_id if chat_id is not None else user_id
+    update.effective_chat.type = chat_type
+    update.effective_message.reply_text = AsyncMock()
+    update.effective_message.chat.send_action = AsyncMock()
+    return update
 
 
 def test_config_constants():
@@ -29,8 +77,8 @@ def test_config_constants():
     assert "gemini-3.6-flash" in config.GEMINI_MODELS
 
 
-def test_database_in_memory_fallback():
-    """Test in-memory message saving and loading when database is offline or unset."""
+def test_database_persists_messages_in_isolated_sqlite():
+    """Test normal SQLite-backed message saving and loading."""
     test_chat_id = 999999999
     database.db_save_message(test_chat_id, "user", "hello miu")
     database.db_save_message(test_chat_id, "model", "hey there!")
@@ -157,20 +205,16 @@ def test_access_control_three_accounts():
     """Test requirement 3 & 9: Verify owner, girlfriend, and unknown accounts access."""
     import asyncio
     import bot
-    from unittest.mock import AsyncMock, MagicMock
-
     async def _test():
         handler_called = False
 
-        @bot.authorized_only
+        @bot.private_authorized_only
         async def sample_handler(update, context):
             nonlocal handler_called
             handler_called = True
 
         # Scenario 1: Unknown user
-        mock_unknown_update = MagicMock()
-        mock_unknown_update.effective_user.id = 9876543210
-        mock_unknown_update.effective_message.reply_text = AsyncMock()
+        mock_unknown_update = _mock_update(9876543210)
 
         handler_called = False
         await sample_handler(mock_unknown_update, MagicMock())
@@ -180,9 +224,7 @@ def test_access_control_three_accounts():
         )
 
         # Scenario 2: Owner account
-        mock_owner_update = MagicMock()
-        mock_owner_update.effective_user.id = config.OWNER_USER_ID
-        mock_owner_update.effective_message.reply_text = AsyncMock()
+        mock_owner_update = _mock_update(config.OWNER_USER_ID)
 
         handler_called = False
         await sample_handler(mock_owner_update, MagicMock())
@@ -190,9 +232,7 @@ def test_access_control_three_accounts():
         mock_owner_update.effective_message.reply_text.assert_not_called()
 
         # Scenario 3: Girlfriend account
-        mock_gf_update = MagicMock()
-        mock_gf_update.effective_user.id = config.GIRLFRIEND_USER_ID
-        mock_gf_update.effective_message.reply_text = AsyncMock()
+        mock_gf_update = _mock_update(config.GIRLFRIEND_USER_ID)
 
         handler_called = False
         await sample_handler(mock_gf_update, MagicMock())
@@ -206,21 +246,15 @@ def test_role_restricted_features():
     """Test requirement 4 & 6: Owner cannot access girlfriend-only, and girlfriend cannot access owner-only."""
     import asyncio
     import bot
-    from unittest.mock import AsyncMock, MagicMock
-
     async def _test():
         # 1. /report is Owner-only
-        mock_gf_update = MagicMock()
-        mock_gf_update.effective_user.id = config.GIRLFRIEND_USER_ID
-        mock_gf_update.effective_message.reply_text = AsyncMock()
+        mock_gf_update = _mock_update(config.GIRLFRIEND_USER_ID)
 
         await bot.ling_report_command(mock_gf_update, MagicMock())
         mock_gf_update.effective_message.reply_text.assert_called_once_with("This report is only for Yuke 💕")
 
         # 2. /callyuke is Girlfriend-only
-        mock_owner_update = MagicMock()
-        mock_owner_update.effective_user.id = config.OWNER_USER_ID
-        mock_owner_update.effective_message.reply_text = AsyncMock()
+        mock_owner_update = _mock_update(config.OWNER_USER_ID)
 
         await bot.call_yuke_command(mock_owner_update, MagicMock())
         mock_owner_update.effective_message.reply_text.assert_called_once_with("This command is only for Ling 💕")
@@ -232,31 +266,23 @@ def test_myid_command_all_three_accounts():
     """Test requirement 8: /myid works for owner, girlfriend, and unknown accounts."""
     import asyncio
     import bot
-    from unittest.mock import AsyncMock, MagicMock
-
     async def _test():
         # 1. Owner running /myid
-        owner_update = MagicMock()
-        owner_update.effective_user.id = config.OWNER_USER_ID
-        owner_update.effective_message.reply_text = AsyncMock()
+        owner_update = _mock_update(config.OWNER_USER_ID)
         await bot.my_id_command(owner_update, MagicMock())
         owner_text = owner_update.effective_message.reply_text.call_args[0][0]
         assert str(config.OWNER_USER_ID) in owner_text
         assert "YUKE" in owner_text.upper()
 
         # 2. Girlfriend running /myid
-        gf_update = MagicMock()
-        gf_update.effective_user.id = config.GIRLFRIEND_USER_ID
-        gf_update.effective_message.reply_text = AsyncMock()
+        gf_update = _mock_update(config.GIRLFRIEND_USER_ID)
         await bot.my_id_command(gf_update, MagicMock())
         gf_text = gf_update.effective_message.reply_text.call_args[0][0]
         assert str(config.GIRLFRIEND_USER_ID) in gf_text
         assert "LINGLING" in gf_text.upper()
 
         # 3. Unknown user running /myid
-        unknown_update = MagicMock()
-        unknown_update.effective_user.id = 999111222
-        unknown_update.effective_message.reply_text = AsyncMock()
+        unknown_update = _mock_update(999111222)
         await bot.my_id_command(unknown_update, MagicMock())
         unknown_text = unknown_update.effective_message.reply_text.call_args[0][0]
         assert "999111222" in unknown_text
@@ -269,29 +295,21 @@ def test_whoami_command_all_three_accounts():
     """Test /whoami returns exact requested format: user ID and detected role."""
     import asyncio
     import bot
-    from unittest.mock import AsyncMock, MagicMock
-
     async def _test():
         # 1. Yuke
-        yuke_update = MagicMock()
-        yuke_update.effective_user.id = config.OWNER_USER_ID
-        yuke_update.effective_message.reply_text = AsyncMock()
+        yuke_update = _mock_update(config.OWNER_USER_ID)
         await bot.whoami_command(yuke_update, MagicMock())
         yuke_text = yuke_update.effective_message.reply_text.call_args[0][0]
         assert yuke_text == f"Your Telegram ID: {config.OWNER_USER_ID}\nDetected role: YUKE"
 
         # 2. Lingling
-        ling_update = MagicMock()
-        ling_update.effective_user.id = config.GIRLFRIEND_USER_ID
-        ling_update.effective_message.reply_text = AsyncMock()
+        ling_update = _mock_update(config.GIRLFRIEND_USER_ID)
         await bot.whoami_command(ling_update, MagicMock())
         ling_text = ling_update.effective_message.reply_text.call_args[0][0]
         assert ling_text == f"Your Telegram ID: {config.GIRLFRIEND_USER_ID}\nDetected role: LINGLING"
 
         # 3. Unknown
-        unk_update = MagicMock()
-        unk_update.effective_user.id = 888777666
-        unk_update.effective_message.reply_text = AsyncMock()
+        unk_update = _mock_update(888777666)
         await bot.whoami_command(unk_update, MagicMock())
         unk_text = unk_update.effective_message.reply_text.call_args[0][0]
         assert unk_text == "Your Telegram ID: 888777666\nDetected role: UNKNOWN"
@@ -432,6 +450,8 @@ def test_is_query_about_ling():
     assert ai_service.is_query_about_ling("summarize her messages") is True
     assert ai_service.is_query_about_ling("what did she text") is True
     assert ai_service.is_query_about_ling("how is ling doing today?") is True
+    assert ai_service.is_query_about_ling("What happened on Lingling's birthday?") is True
+    assert ai_service.is_query_about_ling("What did I tell you about her business?") is True
 
     # Relays and general messages should NOT trigger
     assert ai_service.is_query_about_ling("tell ling I love her") is False
@@ -729,8 +749,758 @@ def test_analyze_ling_message_holistically():
         assert "exam anxiety" in prof.get("recurring_concerns", [])
 
 
+def test_private_authorization_requires_user_and_private_chat():
+    import asyncio
+    import bot
+
+    async def _test():
+        allowed = _mock_update(config.OWNER_USER_ID, "private")
+        allowed_calls = []
+
+        @bot.private_authorized_only
+        async def sample_handler(update, context):
+            allowed_calls.append(update.effective_user.id)
+
+        await sample_handler(allowed, MagicMock())
+        assert allowed_calls == [config.OWNER_USER_ID]
+        allowed.effective_message.reply_text.assert_not_called()
+
+        for user_id, chat_type in (
+            (config.OWNER_USER_ID, "group"),
+            (config.OWNER_USER_ID, "supergroup"),
+            (config.OWNER_USER_ID, "channel"),
+            (9876543210, "private"),
+            (9876543210, "group"),
+        ):
+            denied = _mock_update(user_id, chat_type, chat_id=-100123)
+            await sample_handler(denied, MagicMock())
+            assert denied.effective_message.reply_text.call_count == 1
+            response = denied.effective_message.reply_text.call_args.args[0]
+            if chat_type != "private":
+                assert response == bot.PRIVATE_CHAT_ONLY_MESSAGE
+            else:
+                assert response == "Sorry, this is a private bot. ❤️"
+
+        assert allowed_calls == [config.OWNER_USER_ID]
+
+    asyncio.run(_test())
 
 
+def test_clear_hides_pre_clear_records_from_all_retrievals():
+    import asyncio
+    import bot
+
+    user_id = config.OWNER_USER_ID
+    old_at = time.time() - 60
+    old_date = config.get_cambodia_date(old_at)
+    old_text = "preclear private sentinel violet"
+
+    database.db_save_message(user_id, "user", old_text, date_str=old_date, created_at=old_at)
+    database.db_save_fact(user_id, "preclear favorite", created_at=old_at)
+    database.db_log_mood(user_id, 2, "stressed", created_at=old_at)
+    database.db_save_memory_item(
+        user_id, "detail", old_text, old_text, date_str=old_date, created_at=old_at
+    )
+    database.db_save_or_update_summary(user_id, old_date, old_text, created_at=old_at)
+    database.db_save_user_profile(user_id, {"favorite_things": [old_text]}, updated_at=old_at)
+    database.db_save_embedding(user_id, old_text, [1.0, 0.0], created_at=old_at)
+
+    assert database.db_load_recent_history(user_id)
+    assert database.db_search_messages_by_keyword(user_id, "violet")
+    assert database.db_search_messages_by_date(user_id, old_date)
+    assert database.db_search_similar_messages(user_id, [1.0, 0.0], threshold=0.9)
+    assert database.db_get_memories_for_user(user_id)
+    assert database.db_get_recent_summaries(user_id)
+
+    async def _clear():
+        update = _mock_update(user_id)
+        context = MagicMock()
+        context.user_data = {"pending_relay": "private relay text"}
+        ai_service.chat_histories[user_id] = [{"role": "user", "text": old_text}]
+        await bot.clear_memory(update, context)
+        assert "pending_relay" not in context.user_data
+        assert update.effective_message.reply_text.called
+
+    asyncio.run(_clear())
+    cleared_at = database.db_get_cleared_at(user_id)
+
+    assert database.db_load_recent_history(user_id) == []
+    assert database.db_get_recent_messages_with_dates(user_id) == []
+    assert database.db_search_messages_by_keyword(user_id, "violet") == []
+    assert database.db_search_messages_by_date(user_id, old_date) == []
+    assert database.db_search_similar_messages(user_id, [1.0, 0.0], threshold=0.9) == []
+    assert database.db_get_facts(user_id) == []
+    assert database.db_get_mood_summary(user_id, days=3650) == []
+    assert database.db_get_memories_for_user(user_id) == []
+    assert database.db_get_recent_summaries(user_id) == []
+    assert database.db_get_user_profile(user_id)["favorite_things"] == []
+
+    new_at = cleared_at + 1
+    database.db_save_message(user_id, "user", "new after clear", date_str=old_date, created_at=new_at)
+    database.db_save_fact(user_id, "new favorite", created_at=new_at)
+    database.db_log_mood(user_id, 4, "happy", created_at=new_at)
+    database.db_save_memory_item(
+        user_id, "detail", "new detail", "new after clear", date_str=old_date, created_at=new_at
+    )
+    database.db_save_or_update_summary(user_id, old_date, "new summary", created_at=new_at)
+    database.db_save_user_profile(user_id, {"favorite_things": ["new favorite"]}, updated_at=new_at)
+    database.db_save_embedding(user_id, "new semantic text", [1.0, 0.0], created_at=new_at)
+
+    assert [m["text"] for m in database.db_load_recent_history(user_id)] == ["new after clear"]
+    assert [m["text"] for m in database.db_search_messages_by_keyword(user_id, "new after")] == ["new after clear"]
+    assert [m["text"] for m in database.db_search_messages_by_date(user_id, old_date)] == ["new after clear"]
+    assert database.db_get_facts(user_id) == ["new favorite"]
+    assert [m["label"] for m in database.db_get_mood_summary(user_id, days=3650)] == ["happy"]
+    assert [m["content"] for m in database.db_get_memories_for_user(user_id)] == ["new detail"]
+    assert [m["summary"] for m in database.db_get_recent_summaries(user_id)] == ["new summary"]
+    assert database.db_get_user_profile(user_id)["favorite_things"] == ["new favorite"]
+    similar = database.db_search_similar_messages(user_id, [1.0, 0.0], threshold=0.9)
+    assert [m["text"] for m in similar] == ["new semantic text"]
+
+
+def test_clear_prevents_old_history_from_report_and_ai_context():
+    import asyncio
+    import bot
+    from unittest.mock import patch
+
+    user_id = config.GIRLFRIEND_USER_ID
+    old_at = time.time() - 60
+    secret_text = "old private report sentinel amethyst"
+    database.db_save_message(user_id, "user", secret_text, created_at=old_at)
+    ai_service.chat_histories[user_id] = [{"role": "user", "text": secret_text}]
+
+    async def _test():
+        clear_update = _mock_update(user_id)
+        clear_context = MagicMock()
+        clear_context.user_data = {}
+        await bot.clear_memory(clear_update, clear_context)
+
+        report_update = _mock_update(config.OWNER_USER_ID)
+        await bot.ling_report_command(report_update, MagicMock())
+        assert not any(secret_text in str(call) for call in report_update.effective_message.reply_text.call_args_list)
+
+        answer = await ai_service.answer_yuke_query_about_ling(
+            "what did ling say about amethyst?", config.OWNER_USER_ID
+        )
+        assert secret_text not in answer
+
+        mock_generate = AsyncMock(return_value="fresh answer")
+        with patch("ai_service.generate_gemini_response", mock_generate):
+            await ai_service.generate_companion_response(
+                chat_id=user_id,
+                user_id=user_id,
+                user_message="fresh question",
+            )
+        assert secret_text not in repr(mock_generate.call_args.args[0])
+
+    asyncio.run(_test())
+
+
+def test_clear_timestamp_never_moves_backwards(monkeypatch):
+    user_id = config.OWNER_USER_ID
+    database.db_clear_user_history(user_id)
+    first_clear = database.db_get_cleared_at(user_id)
+
+    monkeypatch.setattr(database.time, "time", lambda: first_clear - 10)
+    database.db_clear_user_history(user_id)
+
+    assert database.db_get_cleared_at(user_id) == first_clear
+
+
+def test_history_load_finishing_after_clear_does_not_repopulate_stale_cache(monkeypatch):
+    import asyncio
+    import threading
+
+    user_id = config.GIRLFRIEND_USER_ID
+    stale_text = "synthetic stale history cache marker"
+    database.db_save_message(user_id, "user", stale_text, created_at=time.time() - 60)
+
+    started = threading.Event()
+    release = threading.Event()
+    original_load = ai_service.db_load_recent_history
+    load_count = 0
+
+    def _delayed_load(chat_id, limit):
+        nonlocal load_count
+        load_count += 1
+        if load_count == 1:
+            started.set()
+            if not release.wait(timeout=2):
+                raise TimeoutError("synthetic history loader timed out")
+            return [{"role": "user", "text": stale_text}]
+        return original_load(chat_id, limit)
+
+    monkeypatch.setattr(ai_service, "db_load_recent_history", _delayed_load)
+
+    async def _load_during_clear():
+        load_task = asyncio.create_task(ai_service.get_chat_history_async(user_id))
+        assert await asyncio.to_thread(started.wait, 1)
+        await asyncio.to_thread(database.db_clear_user_history, user_id)
+        ai_service.invalidate_chat_history(user_id)
+        release.set()
+        result = await load_task
+        assert result == []
+
+    asyncio.run(_load_during_clear())
+    assert stale_text not in str(ai_service.chat_histories[user_id])
+
+
+def test_failed_ling_query_does_not_return_messages_cleared_during_generation(monkeypatch):
+    import asyncio
+
+    created_at = time.time()
+    today = config.get_cambodia_date(created_at)
+    database.db_save_message(
+        config.GIRLFRIEND_USER_ID,
+        "user",
+        "synthetic pre-clear history marker",
+        date_str=today,
+        created_at=created_at - 10,
+    )
+
+    async def _clear_then_fail(*args, **kwargs):
+        await asyncio.to_thread(database.db_clear_user_history, config.GIRLFRIEND_USER_ID)
+        raise RuntimeError("synthetic provider error")
+
+    monkeypatch.setattr(ai_service, "generate_gemini_response", _clear_then_fail)
+
+    with pytest.raises(ai_service.RequestClearedError):
+        asyncio.run(
+            ai_service.answer_yuke_query_about_ling(
+                "What did Ling say today?",
+                config.OWNER_USER_ID,
+                created_at=created_at,
+            )
+        )
+
+
+def test_sqlite_database_file_has_private_permissions():
+    if os.name != "posix":
+        pytest.skip("POSIX file permissions are not available")
+
+    assert os.stat(database.SQLITE_DB_PATH).st_mode & 0o777 == 0o600
+    db_dir = os.path.dirname(database.SQLITE_DB_PATH)
+    assert os.stat(db_dir).st_mode & 0o777 == 0o700
+
+
+def test_http_transport_request_logs_do_not_run_at_info_level():
+    import logging
+    import bot
+
+    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+    assert logging.getLogger("httpcore").getEffectiveLevel() >= logging.WARNING
+
+
+def test_owner_relay_is_not_recorded_as_a_message_from_ling(monkeypatch):
+    import asyncio
+    import bot
+
+    relay_text = "synthetic relay content marker"
+
+    async def _test():
+        update = _mock_update(config.OWNER_USER_ID)
+        update.effective_message.text = "yes"
+        context = MagicMock()
+        context.user_data = {"pending_relay": relay_text}
+        context.bot.send_message = AsyncMock()
+        generated = AsyncMock(return_value="synthetic generated reply")
+        monkeypatch.setattr(bot, "generate_companion_response", generated)
+
+        await bot.handle_message(update, context)
+
+        generated.assert_awaited_once()
+        assert generated.await_args.kwargs["save_to_history"] is False
+        context.bot.send_message.assert_awaited_once()
+        stored = database.db_load_recent_history(config.GIRLFRIEND_USER_ID)
+        assert stored == [{"role": "model", "text": "synthetic generated reply"}]
+        assert relay_text not in str(stored)
+        assert database.db_get_embeddings_for_user(config.GIRLFRIEND_USER_ID) == []
+
+    asyncio.run(_test())
+
+
+def test_relay_parsing_preserves_original_capitalization():
+    import asyncio
+    import bot
+
+    relay_text = "MiXeD ProperName API"
+
+    async def _test():
+        owner_update = _mock_update(config.OWNER_USER_ID)
+        owner_update.effective_message.text = f'Tell Ling "{relay_text}"'
+        owner_context = MagicMock()
+        owner_context.user_data = {}
+        await bot.handle_message(owner_update, owner_context)
+        assert owner_context.user_data["pending_relay"] == relay_text
+
+        ling_update = _mock_update(config.GIRLFRIEND_USER_ID)
+        ling_update.effective_message.text = f'Tell Yuke "{relay_text}"'
+        ling_context = MagicMock()
+        ling_context.bot.send_message = AsyncMock()
+        await bot.handle_message(ling_update, ling_context)
+        assert relay_text in ling_context.bot.send_message.await_args.kwargs["text"]
+
+    asyncio.run(_test())
+
+
+def test_distress_alert_does_not_forward_original_message(monkeypatch):
+    import asyncio
+
+    original_text = "synthetic distress message marker"
+    fake_bot = MagicMock()
+    fake_bot.send_message = AsyncMock()
+    monkeypatch.setattr(ai_service, "last_distress_alert_time", 0.0)
+    monkeypatch.setattr(
+        ai_service,
+        "generate_gemini_response",
+        AsyncMock(return_value="DISTRESSED: YES\nSUMMARY: She seems stressed."),
+    )
+
+    asyncio.run(
+        ai_service.detect_and_report_ling_distress(
+            fake_bot,
+            original_text,
+            created_at=time.time(),
+        )
+    )
+
+    fake_bot.send_message.assert_awaited_once()
+    alert_text = fake_bot.send_message.await_args.kwargs["text"]
+    assert original_text not in alert_text
+    assert "private check-in" in alert_text
+
+
+def test_holistic_distress_alert_does_not_forward_original_message(monkeypatch):
+    import asyncio
+
+    original_text = "synthetic holistic distress marker"
+    fake_bot = MagicMock()
+    fake_bot.send_message = AsyncMock()
+    result = (
+        '{"emotional_state":{"score":2,"label":"stressed"},'
+        '"distress":{"is_distressed":true,"summary":"She seems stressed."},'
+        '"facts":[],"memories":[],"profile_updates":{"favorite_things":[],'
+        '"ongoing_topics":[],"recurring_concerns":[]}}'
+    )
+    monkeypatch.setattr(ai_service, "last_distress_alert_time", 0.0)
+    monkeypatch.setattr(ai_service, "generate_gemini_response", AsyncMock(return_value=result))
+
+    asyncio.run(
+        ai_service.analyze_ling_message_holistically(
+            original_text,
+            config.GIRLFRIEND_USER_ID,
+            fake_bot,
+            created_at=time.time(),
+        )
+    )
+
+    fake_bot.send_message.assert_awaited_once()
+    alert_text = fake_bot.send_message.await_args.kwargs["text"]
+    assert original_text not in alert_text
+    assert "private check-in" in alert_text
+
+
+def test_scheduled_greeting_is_suppressed_when_clear_occurs_during_generation(monkeypatch):
+    import asyncio
+    import bot
+
+    fake_bot = MagicMock()
+    fake_bot.send_message = AsyncMock()
+
+    async def _clear_before_return(*args, **kwargs):
+        assert kwargs["clear_cutoffs"][config.GIRLFRIEND_USER_ID] >= 0
+        database.db_clear_user_history(config.GIRLFRIEND_USER_ID)
+        return "synthetic stale scheduled reply"
+
+    monkeypatch.setattr(bot, "generate_companion_response", _clear_before_return)
+    asyncio.run(bot.send_good_morning(fake_bot))
+
+    fake_bot.send_message.assert_not_awaited()
+
+
+def test_failed_pdf_write_removes_temporary_file(monkeypatch, tmp_path):
+    import asyncio
+    import ai_service
+
+    paths = []
+    real_named_temporary_file = ai_service.tempfile.NamedTemporaryFile
+
+    def _tracked_temp_file(*args, **kwargs):
+        tmp = real_named_temporary_file(*args, dir=tmp_path, **kwargs)
+        paths.append(tmp.name)
+        return tmp
+
+    class _FailingPDF:
+        def set_margins(self, *args): pass
+        def set_auto_page_break(self, *args, **kwargs): pass
+        def add_page(self): pass
+        def set_font(self, *args, **kwargs): pass
+        def multi_cell(self, *args, **kwargs): pass
+        def ln(self, *args): pass
+        def set_draw_color(self, *args): pass
+        def line(self, *args): pass
+        def get_y(self): return 0
+        def output(self, *args): raise OSError("synthetic write failure")
+
+    monkeypatch.setattr(ai_service.tempfile, "NamedTemporaryFile", _tracked_temp_file)
+    monkeypatch.setitem(sys.modules, "fpdf", SimpleNamespace(FPDF=_FailingPDF))
+    monkeypatch.setattr(ai_service, "ensure_font", AsyncMock(return_value=False))
+
+    with pytest.raises(OSError, match="synthetic write failure"):
+        asyncio.run(
+            ai_service.create_and_send_pdf(
+                MagicMock(),
+                config.OWNER_USER_ID,
+                "synthetic title",
+                "synthetic content",
+            )
+        )
+
+    assert paths
+    assert all(not os.path.exists(path) for path in paths)
+
+
+def test_cancelled_pdf_write_removes_completed_temporary_file(monkeypatch, tmp_path):
+    import asyncio
+    import threading
+    import ai_service
+
+    paths = []
+    started = threading.Event()
+    release = threading.Event()
+    real_named_temporary_file = ai_service.tempfile.NamedTemporaryFile
+
+    def _tracked_temp_file(*args, **kwargs):
+        tmp = real_named_temporary_file(*args, dir=tmp_path, **kwargs)
+        paths.append(tmp.name)
+        return tmp
+
+    class _BlockingPDF:
+        def set_margins(self, *args): pass
+        def set_auto_page_break(self, *args, **kwargs): pass
+        def add_page(self): pass
+        def set_font(self, *args, **kwargs): pass
+        def multi_cell(self, *args, **kwargs): pass
+        def ln(self, *args): pass
+        def set_draw_color(self, *args): pass
+        def line(self, *args): pass
+        def get_y(self): return 0
+        def output(self, path):
+            started.set()
+            if not release.wait(timeout=2):
+                raise TimeoutError("synthetic PDF writer timed out")
+            with open(path, "wb") as output_file:
+                output_file.write(b"synthetic PDF")
+
+    monkeypatch.setattr(ai_service.tempfile, "NamedTemporaryFile", _tracked_temp_file)
+    monkeypatch.setitem(sys.modules, "fpdf", SimpleNamespace(FPDF=_BlockingPDF))
+    monkeypatch.setattr(ai_service, "ensure_font", AsyncMock(return_value=False))
+
+    async def _cancel_during_write():
+        task = asyncio.create_task(
+            ai_service.create_and_send_pdf(
+                MagicMock(),
+                config.OWNER_USER_ID,
+                "synthetic title",
+                "synthetic content",
+            )
+        )
+        assert await asyncio.to_thread(started.wait, 1)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.05)
+
+    asyncio.run(_cancel_during_write())
+
+    assert paths
+    assert all(not os.path.exists(path) for path in paths)
+
+
+def test_message_body_is_not_written_to_logs(caplog):
+    import asyncio
+    import bot
+    from unittest.mock import patch
+
+    private_text = "private log sentinel cobalt"
+    update = _mock_update(config.OWNER_USER_ID)
+    update.effective_message.text = private_text
+    update.effective_message.message_id = 44
+    ai_service._user_last_msg_time[config.OWNER_USER_ID] = time.monotonic()
+
+    async def _test():
+        with patch("bot.generate_companion_response", AsyncMock(return_value="safe reply")):
+            await bot.handle_message(update, MagicMock())
+
+    caplog.set_level("INFO")
+    asyncio.run(_test())
+    assert private_text not in caplog.text
+    assert "message_received" in caplog.text
+
+
+def test_database_failures_raise_without_memory_fallback(monkeypatch, caplog):
+    @contextmanager
+    def failed_connection():
+        raise sqlite3.OperationalError("private database failure sentinel")
+        yield
+
+    monkeypatch.setattr(database, "_db_connection", failed_connection)
+    user_id = 845678901
+    secret_text = "private database message sentinel"
+
+    with pytest.raises(database.DatabaseOperationError):
+        database.db_save_message(user_id, "user", secret_text)
+    assert database._in_memory_messages[user_id] == []
+    assert secret_text not in caplog.text
+
+    with pytest.raises(database.DatabaseInitializationError):
+        database.init_db()
+    assert "private database failure sentinel" not in caplog.text
+
+
+def test_long_term_memory_survives_storage_reinitialization():
+    user_id = config.GIRLFRIEND_USER_ID
+    database.db_save_long_term_memory(
+        user_id,
+        "person:lingling",
+        "date",
+        "birthday",
+        "Lingling's birthday is January 6",
+        related_entities=["person:lingling"],
+        importance=0.95,
+        confidence=0.9,
+    )
+
+    # Re-running schema initialization simulates rebuilding the storage layer;
+    # retrieval must come from the temporary SQLite file, not a Python cache.
+    database.init_db()
+    records = database.db_get_long_term_memories(user_id)
+    assert len(records) == 1
+    assert records[0]["fact_key"] == "birthday"
+    assert records[0]["content"] == "Lingling's birthday is January 6"
+
+
+def test_semantic_memory_context_retrieves_birthday_from_different_wording(monkeypatch):
+    import asyncio
+
+    user_id = config.OWNER_USER_ID
+    source_text = "Lingling's birthday is January 6"
+    timestamp = time.time() - 86400
+    database.db_save_message(user_id, "user", source_text, message_id=7001, created_at=timestamp)
+    database.db_save_embedding(user_id, source_text, [1.0, 0.0, 0.0], message_id=7001, created_at=timestamp)
+    database.db_save_long_term_memory(
+        user_id,
+        "person:lingling",
+        "date",
+        "birthday",
+        source_text,
+        related_entities=["person:lingling"],
+        importance=0.95,
+        confidence=0.9,
+        created_at=timestamp,
+    )
+    monkeypatch.setattr(ai_service, "get_embedding", AsyncMock(return_value=[0.99, 0.01, 0.0]))
+
+    context = asyncio.run(ai_service.build_memory_context(user_id, "When is her birthday?", max_tokens=350))
+    assert "January 6" in context
+    assert "[current fact]" in context
+
+
+def test_repeated_long_term_facts_merge_metadata_without_duplicates():
+    user_id = config.OWNER_USER_ID
+    database.db_save_long_term_memory(
+        user_id, "user:5350669125", "general", "favorite_color",
+        "Yuke's favorite color is white", importance=0.7, confidence=0.6,
+        created_at=1000.0,
+    )
+    database.db_save_long_term_memory(
+        user_id, "user:5350669125", "preference", "favorite_color",
+        "Yuke likes the color white", importance=0.8, confidence=0.8,
+        created_at=2000.0,
+    )
+
+    records = database.db_get_long_term_memories(user_id)
+    assert len(records) == 1
+    assert records[0]["content"] == "Yuke's favorite color is white"
+    assert records[0]["mention_count"] == 2
+    assert records[0]["confidence"] > 0.8
+    assert records[0]["first_seen"] == 1000.0
+    assert records[0]["last_seen"] == 2000.0
+
+
+def test_explicit_memory_correction_replaces_current_value_and_keeps_previous():
+    user_id = config.OWNER_USER_ID
+    database.db_save_long_term_memory(
+        user_id, "user:5350669125", "general", "favorite_color",
+        "Yuke's favorite color is white", importance=0.8, confidence=0.8,
+        created_at=1000.0,
+    )
+    database.db_save_long_term_memory(
+        user_id, "user:5350669125", "preference", "favorite_color",
+        "Yuke's favorite color is black", importance=0.9, confidence=0.95,
+        explicit_correction=True, created_at=2000.0,
+    )
+
+    records = database.db_get_long_term_memories(user_id)
+    assert len(records) == 1
+    assert records[0]["content"] == "Yuke's favorite color is black"
+    assert records[0]["previous_content"] == "Yuke's favorite color is white"
+
+
+def test_memory_extractor_uses_current_fact_to_recognize_new_value(monkeypatch):
+    import asyncio
+
+    user_id = config.OWNER_USER_ID
+    database.db_save_long_term_memory(
+        user_id, f"user:{user_id}", "preference", "favorite_color",
+        "Yuke's favorite color is white", importance=0.9, confidence=0.9,
+        created_at=time.time() - 100,
+    )
+    generation = AsyncMock(return_value=(
+        '{"memories":[{"entity":"self","category":"preference",'
+        '"key":"favorite_color","content":"Yuke\'s favorite color is black",'
+        '"importance":0.9,"confidence":0.95,"explicit_correction":true}]}'
+    ))
+    monkeypatch.setattr(ai_service, "generate_gemini_response", generation)
+
+    asyncio.run(ai_service.extract_and_save_facts(
+        user_id,
+        "My favorite color is black",
+        user_id=user_id,
+        source_message_id=7331,
+    ))
+
+    prompt = generation.call_args.args[0]
+    assert "white" in prompt
+    records = database.db_get_long_term_memories(user_id)
+    assert len(records) == 1
+    assert records[0]["content"] == "Yuke's favorite color is black"
+    assert records[0]["previous_content"] == "Yuke's favorite color is white"
+
+
+def test_retrieval_ranks_relevant_old_birthday_above_recent_unrelated_facts(monkeypatch):
+    import asyncio
+
+    user_id = config.OWNER_USER_ID
+    now = time.time()
+    records = [
+        ("date", "birthday", "Lingling's birthday is January 6", "person:lingling", now - 180 * 86400),
+        ("education", "university", "Lingling studies at the Royal University of Phnom Penh", "person:lingling", now),
+        ("general", "programming", "Yuke is learning Python programming", "user:5350669125", now),
+        ("preference", "favorite_food", "Lingling likes spicy noodles", "person:lingling", now),
+    ]
+    for category, key, content, entity, timestamp in records:
+        database.db_save_long_term_memory(
+            user_id,
+            entity,
+            category,
+            key,
+            content,
+            related_entities=[entity],
+            importance=0.9,
+            confidence=0.9,
+            created_at=timestamp,
+        )
+    monkeypatch.setattr(ai_service, "get_embedding", AsyncMock(return_value=[]))
+
+    context = asyncio.run(ai_service.build_memory_context(user_id, "What happened on Lingling's birthday?", max_tokens=500))
+    assert context.index("January 6") < context.index("Royal University")
+
+
+def test_clear_hides_new_canonical_memories_summaries_and_embeddings(monkeypatch):
+    import asyncio
+
+    user_id = config.GIRLFRIEND_USER_ID
+    old_timestamp = time.time() - 100
+    old_text = "preclear important birthday memory amethyst"
+    database.db_save_long_term_memory(
+        user_id, "person:lingling", "date", "birthday", old_text,
+        importance=1.0, confidence=1.0, created_at=old_timestamp,
+    )
+    database.db_save_progressive_summary(
+        user_id,
+        [{"id": 1, "date_str": "2026-09-01"}, {"id": 2, "date_str": "2026-09-02"}],
+        "preclear progressive summary amethyst",
+        created_at=old_timestamp,
+    )
+    database.db_save_embedding(user_id, old_text, [1.0, 0.0], created_at=old_timestamp)
+    database.db_clear_user_history(user_id)
+    monkeypatch.setattr(ai_service, "get_embedding", AsyncMock(return_value=[1.0, 0.0]))
+
+    context = asyncio.run(ai_service.build_memory_context(user_id, "What was the birthday memory?"))
+    assert old_text not in context
+    assert "preclear progressive summary amethyst" not in context
+    assert database.db_search_similar_messages(user_id, [1.0, 0.0], threshold=0.1) == []
+
+
+def test_low_value_messages_do_not_become_long_term_memory():
+    assert ai_service._should_extract_long_term_memory("hi") is False
+    assert ai_service._should_extract_long_term_memory("okay lol") is False
+    assert ai_service._should_extract_long_term_memory("remember this: my favorite color is black") is True
+
+
+def test_embedding_search_reads_database_even_when_process_cache_is_partial():
+    user_id = config.OWNER_USER_ID
+    database.db_save_embedding(user_id, "old persistent message", [1.0, 0.0], created_at=time.time() - 100)
+    database.db_save_embedding(user_id, "new cached message", [0.0, 1.0], created_at=time.time())
+    database._in_memory_embeddings[user_id] = [{
+        "user_id": user_id,
+        "message_id": None,
+        "text": "new cached message",
+        "vector": [0.0, 1.0],
+        "created_at": time.time(),
+    }]
+
+    embeddings = database.db_get_embeddings_for_user(user_id)
+    assert {item["text"] for item in embeddings} == {"old persistent message", "new cached message"}
+
+
+def test_progressive_summary_consolidates_old_chunk_but_keeps_recent_window(monkeypatch):
+    import asyncio
+
+    user_id = config.OWNER_USER_ID
+    base = time.time() - 600
+    for index in range(56):
+        database.db_save_message(
+            user_id,
+            "user" if index % 2 == 0 else "model",
+            f"Conversation detail number {index} about university and birthday plans",
+            created_at=base + index,
+        )
+    monkeypatch.setattr(
+        ai_service,
+        "generate_gemini_response",
+        AsyncMock(return_value="SUMMARY: They discussed university and birthday plans.\nTOPICS: university, birthday"),
+    )
+    monkeypatch.setattr(ai_service, "embed_and_save_message_async", AsyncMock())
+
+    saved = asyncio.run(ai_service.consolidate_older_conversation(user_id, source_created_at=base + 1000))
+    summaries = database.db_get_progressive_summaries(user_id)
+    assert saved is True
+    assert len(summaries) == 1
+    assert summaries[0]["end_message_id"] < max(item.get("id", 0) for item in database.db_get_recent_messages_with_dates(user_id, limit=56))
+    assert "birthday plans" in summaries[0]["summary"]
+
+
+def test_memory_context_is_authorized_bounded_and_does_not_log_contents(monkeypatch, caplog):
+    import asyncio
+
+    unknown_user_id = 998812347
+    assert asyncio.run(ai_service.build_memory_context(unknown_user_id, "private topic")) == ""
+
+    user_id = config.OWNER_USER_ID
+    secret_memory = "synthetic private memory marker garnet"
+    database.db_save_long_term_memory(
+        user_id, "user:5350669125", "general", "private_detail", secret_memory,
+        importance=0.9, confidence=0.9,
+    )
+    monkeypatch.setattr(ai_service, "get_embedding", AsyncMock(return_value=[]))
+    caplog.set_level("INFO")
+    context = asyncio.run(ai_service.build_memory_context(user_id, "private memory question", max_tokens=200))
+    assert secret_memory in context
+    assert len(context) <= 800
+    assert secret_memory not in caplog.text
 
 
 def test_reminders_persistence_and_parsing():

@@ -16,21 +16,31 @@ Performance notes:
 import os
 import time
 import json
-import math
 import threading
+import math
+import re
 import sqlite3
 import logging
 import contextlib
 from collections import defaultdict
+from difflib import SequenceMatcher
 from typing import List, Dict, Optional, Any
 
 import psycopg2
 import psycopg2.extras
 import psycopg2.pool
 
-from config import DATABASE_URL, DB_SSLMODE, SQLITE_DB_PATH, get_cambodia_date
+from config import DATABASE_URL, DB_SSLMODE, SQLITE_DB_PATH, SEMANTIC_SEARCH_CANDIDATE_LIMIT, get_cambodia_date
 
 logger = logging.getLogger(__name__)
+
+
+class DatabaseOperationError(RuntimeError):
+    """Raised when a database read or write cannot be completed."""
+
+
+class DatabaseInitializationError(RuntimeError):
+    """Raised when the configured persistent database cannot be initialized."""
 
 # ── Compile-time backend flag (constant for process lifetime) ──────────────
 _USE_POSTGRES: bool = bool(DATABASE_URL and DATABASE_URL.strip())
@@ -42,13 +52,13 @@ _PG_MAX_CONN = 10
 _pg_sema = threading.BoundedSemaphore(_PG_MAX_CONN)
 
 # ── Fast in-memory caches (instant 0ms reads) ─────────────────────────────
-_facts_cache: Dict[int, List[str]] = defaultdict(list)
-_cleared_at_cache: Dict[int, float] = {}
+_facts_cache: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
 _in_memory_messages: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
 _in_memory_moods: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
 _in_memory_memories: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
 _in_memory_summaries: Dict[int, Dict[str, Dict[str, Any]]] = defaultdict(dict)
 _in_memory_profiles: Dict[int, Dict[str, Any]] = {}
+_in_memory_profile_updated_at: Dict[int, float] = {}
 _in_memory_embeddings: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
 
 # ── Per-user record throttle: skip DB upsert if seen within last 3600 s ───
@@ -64,7 +74,16 @@ def is_postgres() -> bool:
 
 def _get_sqlite_conn() -> sqlite3.Connection:
     """Return a WAL-mode SQLite connection (per-call; SQLite handles concurrency via WAL)."""
-    os.makedirs(os.path.dirname(SQLITE_DB_PATH), exist_ok=True)
+    db_dir = os.path.dirname(SQLITE_DB_PATH) or "."
+    os.makedirs(db_dir, mode=0o700, exist_ok=True)
+    if os.name == "posix":
+        # Keep private messages and memories inaccessible to other local users.
+        os.chmod(db_dir, 0o700)
+        fd = os.open(SQLITE_DB_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
     conn = sqlite3.connect(SQLITE_DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
@@ -124,12 +143,12 @@ def _db_connection():
                 conn.close()
 
 
-def _run_sql(query: str, params: tuple = (), fetch: str = "none", raise_on_error: bool = False) -> Any:
+def _run_sql(query: str, params: tuple = (), fetch: str = "none") -> Any:
     """
     Execute SQL query safely across either PostgreSQL or SQLite.
     Automatically converts %s placeholders to ? for SQLite.
     Uses the connection pool (PG) or a WAL SQLite connection.
-    Logs a WARNING if query takes longer than 200 ms.
+    Logs safe operation metadata if a query fails or takes longer than 200 ms.
     """
     _t0 = time.monotonic()
     actual_query = query if _USE_POSTGRES else query.replace("%s", "?")
@@ -155,13 +174,18 @@ def _run_sql(query: str, params: tuple = (), fetch: str = "none", raise_on_error
             cur.close()
             _elapsed = time.monotonic() - _t0
             if _elapsed > 0.2:
-                logger.warning(f"⚠️ Slow DB query ({_elapsed:.3f}s): {actual_query[:80].strip()}")
+                operation = actual_query.lstrip().split(maxsplit=1)[0].upper()
+                logger.warning("slow_database_operation operation=%s elapsed_seconds=%.3f", operation, _elapsed)
             return result
     except Exception as e:
-        logger.error(f"Database error ({time.monotonic() - _t0:.3f}s): {e}")
-        if raise_on_error:
-            raise
-        return None
+        operation = query.lstrip().split(maxsplit=1)[0].upper() if query.strip() else "UNKNOWN"
+        logger.error(
+            "database_operation_failed operation=%s exception_type=%s elapsed_seconds=%.3f",
+            operation,
+            type(e).__name__,
+            time.monotonic() - _t0,
+        )
+        raise DatabaseOperationError("Database operation failed") from None
 
 
 def init_db() -> None:
@@ -180,9 +204,9 @@ def init_db() -> None:
                 sslmode=DB_SSLMODE,
                 connect_timeout=5,
             )
-            logger.info(f"🔌 PostgreSQL connection pool created (2–{_PG_MAX_CONN} connections)")
+            logger.info("🔌 PostgreSQL connection pool created (2–5 connections)")
         except Exception as pool_err:
-            logger.error(f"Failed to create PG connection pool: {pool_err}")
+            logger.warning("postgres_pool_unavailable exception_type=%s", type(pool_err).__name__)
             _pg_pool = None  # Fall through to fallback per-call connect in _db_connection()
 
     try:
@@ -309,7 +333,7 @@ def init_db() -> None:
                 """
             )
 
-            # 10. Reminders Table (Yuke-scheduled notifications for Ling)
+            # 9b. Reminders (Yuke-scheduled notifications for Ling)
             cur.execute(
                 f"""
                 CREATE TABLE IF NOT EXISTS reminders (
@@ -317,6 +341,50 @@ def init_db() -> None:
                     text TEXT NOT NULL,
                     remind_at {real_type} NOT NULL,
                     sent INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
+
+            # 10. Canonical long-term facts. This is additive so existing history
+            # and legacy memory tables remain available during rollout.
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS long_term_memories (
+                    id {id_type},
+                    user_id BIGINT NOT NULL,
+                    entity_key TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    fact_key TEXT NOT NULL,
+                    related_entities TEXT NOT NULL DEFAULT '[]',
+                    content TEXT NOT NULL,
+                    importance {real_type} NOT NULL DEFAULT 0.5,
+                    confidence {real_type} NOT NULL DEFAULT 0.5,
+                    mention_count INTEGER NOT NULL DEFAULT 1,
+                    first_seen {real_type} NOT NULL,
+                    last_seen {real_type} NOT NULL,
+                    updated_at {real_type} NOT NULL,
+                    source_message_id BIGINT DEFAULT NULL,
+                    previous_content TEXT NOT NULL DEFAULT '',
+                    is_correction INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(user_id, entity_key, fact_key)
+                );
+                """
+            )
+
+            # 11. Progressive summaries of older, bounded message chunks.
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS progressive_memory_summaries (
+                    id {id_type},
+                    user_id BIGINT NOT NULL,
+                    start_message_id BIGINT NOT NULL,
+                    end_message_id BIGINT NOT NULL,
+                    start_date TEXT NOT NULL DEFAULT '',
+                    end_date TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL,
+                    topics TEXT NOT NULL DEFAULT '',
+                    created_at {real_type} NOT NULL,
+                    UNIQUE(user_id, start_message_id, end_message_id)
                 );
                 """
             )
@@ -336,13 +404,16 @@ def init_db() -> None:
                 "CREATE INDEX IF NOT EXISTS idx_summaries_user        ON conversation_summaries (user_id);",
                 # message_embeddings: filter by user_id
                 "CREATE INDEX IF NOT EXISTS idx_embeddings_user       ON message_embeddings (user_id);",
+                "CREATE INDEX IF NOT EXISTS idx_long_memories_user_updated ON long_term_memories (user_id, updated_at DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_long_memories_entity ON long_term_memories (user_id, entity_key, category);",
+                "CREATE INDEX IF NOT EXISTS idx_progressive_summaries_user ON progressive_memory_summaries (user_id, created_at DESC);",
             ]
 
             for stmt in index_stmts:
                 try:
                     cur.execute(stmt)
                 except Exception as idx_err:
-                    logger.debug(f"Index creation notice: {idx_err}")
+                    logger.warning("database_index_creation_skipped exception_type=%s", type(idx_err).__name__)
 
             # Backward compatibility schema migration for messages table
             try:
@@ -357,15 +428,17 @@ def init_db() -> None:
                     if "message_id" not in columns:
                         cur.execute("ALTER TABLE messages ADD COLUMN message_id INTEGER DEFAULT NULL;")
             except Exception as mig_err:
-                logger.debug(f"Schema migration notice: {mig_err}")
+                logger.error("database_schema_migration_failed exception_type=%s", type(mig_err).__name__)
+                raise
 
             cur.close()
 
-        backend_name = "PostgreSQL cloud DB" if _USE_POSTGRES else f"local SQLite DB ({SQLITE_DB_PATH})"
+        backend_name = "PostgreSQL" if _USE_POSTGRES else "SQLite"
         logger.info(f"Database initialized successfully with {backend_name} ✅")
         db_prune_old_embeddings()
     except Exception as e:
-        logger.error(f"Failed to init database: {e}")
+        logger.error("database_initialization_failed exception_type=%s", type(e).__name__)
+        raise DatabaseInitializationError("Configured database initialization failed") from None
 
 
 
@@ -384,7 +457,6 @@ def db_record_user(user_id: int, role: str, display_name: Optional[str] = None) 
     if now - last_seen < _USER_RECORD_INTERVAL:
         return  # Skip — already recorded recently
 
-    _user_last_seen[user_id] = now
     query = """
         INSERT INTO users (user_id, role, display_name, first_seen_at, last_seen_at)
         VALUES (%s, %s, %s, %s, %s)
@@ -394,6 +466,7 @@ def db_record_user(user_id: int, role: str, display_name: Optional[str] = None) 
             last_seen_at = excluded.last_seen_at
     """
     _run_sql(query, (user_id, role, display_name or "", now, now))
+    _user_last_seen[user_id] = now
 
 
 def db_get_user(user_id: int) -> Optional[Dict[str, Any]]:
@@ -427,12 +500,17 @@ def db_save_message(
     text: str,
     message_id: Optional[int] = None,
     date_str: Optional[str] = None,
+    created_at: Optional[float] = None,
 ) -> None:
     """Save a conversation message with exact date partition and message ID."""
-    now = time.time()
+    now = created_at if created_at is not None else time.time()
     d_str = date_str or get_cambodia_date(now)
 
-    # In-memory RAM backup
+    query = """
+        INSERT INTO messages (chat_id, role, text, created_at, date_str, message_id)
+        VALUES (%s, %s, %s, %s, %s, %s)
+    """
+    _run_sql(query, (chat_id, role, text, now, d_str, message_id))
     _in_memory_messages[chat_id].append({
         "role": role,
         "text": text,
@@ -440,12 +518,6 @@ def db_save_message(
         "date_str": d_str,
         "message_id": message_id,
     })
-
-    query = """
-        INSERT INTO messages (chat_id, role, text, created_at, date_str, message_id)
-        VALUES (%s, %s, %s, %s, %s, %s)
-    """
-    _run_sql(query, (chat_id, role, text, now, d_str, message_id))
 
 
 def db_load_recent_history(chat_id: int, limit: int = 16) -> List[Dict[str, str]]:
@@ -498,14 +570,15 @@ def db_get_recent_messages_with_dates(user_id: int, limit: int = 30) -> List[Dic
 
 def db_search_messages_by_date(user_id: int, date_str: str, limit: int = 50) -> List[Dict[str, Any]]:
     """Retrieve all messages sent by or to a user on a specific Cambodia date ('YYYY-MM-DD')."""
+    cleared_at = db_get_cleared_at(user_id)
     query = """
         SELECT id, role, text, created_at, date_str
         FROM messages
-        WHERE chat_id = %s AND date_str = %s
+        WHERE chat_id = %s AND date_str = %s AND created_at > %s
         ORDER BY id ASC
         LIMIT %s
     """
-    rows = _run_sql(query, (user_id, date_str, limit), fetch="all")
+    rows = _run_sql(query, (user_id, date_str, cleared_at, limit), fetch="all")
     if rows is not None:
         if _USE_POSTGRES:
             return [
@@ -516,23 +589,27 @@ def db_search_messages_by_date(user_id: int, date_str: str, limit: int = 50) -> 
             {"id": r["id"], "role": r["role"], "text": r["text"], "created_at": r["created_at"], "date_str": r["date_str"]}
             for r in rows
         ]
-    return [m for m in _in_memory_messages[user_id] if m.get("date_str") == date_str][:limit]
+    return [
+        m for m in _in_memory_messages[user_id]
+        if m.get("date_str") == date_str and m["created_at"] > cleared_at
+    ][:limit]
 
 
 def db_search_messages_by_keyword(user_id: int, keyword: str, limit: int = 30) -> List[Dict[str, Any]]:
     """Search messages containing a specific keyword or phrase for a user."""
+    cleared_at = db_get_cleared_at(user_id)
     kw_pattern = f"%{keyword.strip()}%"
     query = """
         SELECT id, role, text, created_at, date_str
         FROM messages
-        WHERE chat_id = %s AND text ILIKE %s
+        WHERE chat_id = %s AND created_at > %s AND text ILIKE %s
         ORDER BY id DESC
         LIMIT %s
     """
     if not is_postgres():
         query = query.replace("ILIKE", "LIKE")
 
-    rows = _run_sql(query, (user_id, kw_pattern, limit), fetch="all")
+    rows = _run_sql(query, (user_id, cleared_at, kw_pattern, limit), fetch="all")
     if rows is not None:
         if _USE_POSTGRES:
             return [
@@ -545,7 +622,10 @@ def db_search_messages_by_keyword(user_id: int, keyword: str, limit: int = 30) -
         ]
 
     kw_lower = keyword.lower()
-    return [m for m in _in_memory_messages[user_id] if kw_lower in m["text"].lower()][-limit:]
+    return [
+        m for m in _in_memory_messages[user_id]
+        if m["created_at"] > cleared_at and kw_lower in m["text"].lower()
+    ][-limit:]
 
 
 # ──────────────────────────────────────────────
@@ -558,6 +638,7 @@ def db_save_memory_item(
     content: str,
     original_text: str,
     date_str: Optional[str] = None,
+    created_at: Optional[float] = None,
 ) -> bool:
     """
     Save a structured memory item linking extracted knowledge back to original text and date.
@@ -567,9 +648,31 @@ def db_save_memory_item(
     if not clean_content or clean_content.upper() == "NONE":
         return False
 
-    now = time.time()
+    now = created_at if created_at is not None else time.time()
     d_str = date_str or get_cambodia_date(now)
 
+    # Gemini can phrase the same extracted item slightly differently on
+    # repeated messages. Avoid growing the legacy activity log with near copies.
+    cleared_at = db_get_cleared_at(user_id)
+    duplicate_rows = _run_sql(
+        """SELECT content FROM important_memories
+           WHERE user_id = %s AND memory_type = %s AND created_at > %s
+           ORDER BY created_at DESC LIMIT 200""",
+        (user_id, memory_type, cleared_at),
+        fetch="all",
+    ) or []
+    clean_norm = " ".join(re.findall(r"[a-z0-9]+", clean_content.lower()))
+    for row in duplicate_rows:
+        existing_content = row[0] if _USE_POSTGRES else row["content"]
+        existing_norm = " ".join(re.findall(r"[a-z0-9]+", str(existing_content).lower()))
+        if clean_norm == existing_norm or SequenceMatcher(None, clean_norm, existing_norm).ratio() >= 0.94:
+            return False
+
+    query = """
+        INSERT INTO important_memories (user_id, date_str, memory_type, content, original_text, created_at)
+        VALUES (%s, %s, %s, %s, %s, %s)
+    """
+    res = _run_sql(query, (user_id, d_str, memory_type, clean_content, original_text, now), fetch="rowcount")
     _in_memory_memories[user_id].append({
         "user_id": user_id,
         "date_str": d_str,
@@ -578,12 +681,6 @@ def db_save_memory_item(
         "original_text": original_text,
         "created_at": now,
     })
-
-    query = """
-        INSERT INTO important_memories (user_id, date_str, memory_type, content, original_text, created_at)
-        VALUES (%s, %s, %s, %s, %s, %s)
-    """
-    res = _run_sql(query, (user_id, d_str, memory_type, clean_content, original_text, now), fetch="rowcount")
     return bool(res and res > 0)
 
 
@@ -594,8 +691,9 @@ def db_get_memories_for_user(
     limit: int = 50,
 ) -> List[Dict[str, Any]]:
     """Retrieve structured memories for a user, optionally filtered by type and date."""
-    clauses = ["user_id = %s"]
-    params = [user_id]
+    cleared_at = db_get_cleared_at(user_id)
+    clauses = ["user_id = %s", "created_at > %s"]
+    params = [user_id, cleared_at]
 
     if memory_type:
         clauses.append("memory_type = %s")
@@ -631,7 +729,7 @@ def db_get_memories_for_user(
         return [dict(r) for r in rows]
 
     # Fallback to RAM cache
-    cached = _in_memory_memories[user_id]
+    cached = [m for m in _in_memory_memories[user_id] if m["created_at"] > cleared_at]
     if memory_type:
         cached = [m for m in cached if m["memory_type"] == memory_type]
     if date_str:
@@ -647,16 +745,10 @@ def db_save_or_update_summary(
     date_str: str,
     summary: str,
     topics: str = "",
+    created_at: Optional[float] = None,
 ) -> None:
     """Save or update a daily compressed summary for long conversation memory."""
-    now = time.time()
-    _in_memory_summaries[user_id][date_str] = {
-        "user_id": user_id,
-        "date_str": date_str,
-        "summary": summary,
-        "topics": topics,
-        "created_at": now,
-    }
+    now = created_at if created_at is not None else time.time()
 
     query = """
         INSERT INTO conversation_summaries (user_id, date_str, summary, topics, created_at)
@@ -665,20 +757,31 @@ def db_save_or_update_summary(
             summary = excluded.summary,
             topics = excluded.topics,
             created_at = excluded.created_at
+        WHERE conversation_summaries.created_at <= excluded.created_at
     """
-    _run_sql(query, (user_id, date_str, summary, topics, now))
+    changed = _run_sql(query, (user_id, date_str, summary, topics, now), fetch="rowcount")
+    existing = _in_memory_summaries[user_id].get(date_str)
+    if changed and (existing is None or existing["created_at"] <= now):
+        _in_memory_summaries[user_id][date_str] = {
+            "user_id": user_id,
+            "date_str": date_str,
+            "summary": summary,
+            "topics": topics,
+            "created_at": now,
+        }
 
 
 def db_get_recent_summaries(user_id: int, limit: int = 7) -> List[Dict[str, Any]]:
     """Retrieve recent daily summaries for long-term multi-day conversation context."""
+    cleared_at = db_get_cleared_at(user_id)
     query = """
         SELECT id, user_id, date_str, summary, topics, created_at
         FROM conversation_summaries
-        WHERE user_id = %s
+        WHERE user_id = %s AND created_at > %s
         ORDER BY date_str DESC
         LIMIT %s
     """
-    rows = _run_sql(query, (user_id, limit), fetch="all")
+    rows = _run_sql(query, (user_id, cleared_at, limit), fetch="all")
     if rows is not None:
         if _USE_POSTGRES:
             return [
@@ -694,8 +797,218 @@ def db_get_recent_summaries(user_id: int, limit: int = 7) -> List[Dict[str, Any]
             ]
         return [dict(r) for r in reversed(rows)]
 
-    cached = list(_in_memory_summaries[user_id].values())
+    cached = [
+        item for item in _in_memory_summaries[user_id].values()
+        if item["created_at"] > cleared_at
+    ]
     return sorted(cached, key=lambda x: x["date_str"])[-limit:]
+
+
+# ──────────────────────────────────────────────
+# Canonical Long-Term Memory & Progressive Summaries
+# ──────────────────────────────────────────────
+def db_save_long_term_memory(
+    user_id: int,
+    entity_key: str,
+    category: str,
+    fact_key: str,
+    content: str,
+    related_entities: Optional[List[str]] = None,
+    importance: float = 0.6,
+    confidence: float = 0.7,
+    explicit_correction: bool = False,
+    source_message_id: Optional[int] = None,
+    created_at: Optional[float] = None,
+) -> bool:
+    """Upsert a canonical fact, merging repeats and retaining explicit corrections."""
+    clean_content = " ".join((content or "").split())[:1000]
+    clean_entity = (entity_key or f"user:{user_id}").strip().lower()[:100]
+    clean_category = re.sub(r"[^a-z0-9_-]+", "_", (category or "general").strip().lower())[:60]
+    clean_key = re.sub(r"[^a-z0-9_-]+", "_", (fact_key or "").strip().lower()).strip("_")[:120]
+    entity_json = json.dumps(sorted({str(entity).strip().lower()[:100] for entity in (related_entities or []) if str(entity).strip()}))
+    if not clean_content:
+        return False
+    if not clean_key:
+        clean_key = re.sub(r"[^a-z0-9]+", "_", clean_content.lower()).strip("_")[:120] or "general_fact"
+
+    importance = max(0.0, min(1.0, float(importance)))
+    confidence = max(0.0, min(1.0, float(confidence)))
+    now = created_at if created_at is not None else time.time()
+    correction = 1 if explicit_correction else 0
+    query = """
+        INSERT INTO long_term_memories (
+            user_id, entity_key, category, fact_key, related_entities, content, importance,
+            confidence, mention_count, first_seen, last_seen, updated_at, source_message_id,
+            previous_content, is_correction
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, '', %s)
+        ON CONFLICT (user_id, entity_key, fact_key) DO UPDATE SET
+            category = excluded.category,
+            content = CASE
+                WHEN excluded.is_correction = 1 AND long_term_memories.updated_at <= excluded.updated_at
+                THEN excluded.content ELSE long_term_memories.content END,
+            previous_content = CASE
+                WHEN excluded.is_correction = 1 AND long_term_memories.updated_at <= excluded.updated_at
+                THEN long_term_memories.content ELSE long_term_memories.previous_content END,
+            importance = CASE
+                WHEN long_term_memories.importance > excluded.importance
+                THEN long_term_memories.importance ELSE excluded.importance END,
+            confidence = 1.0 - ((1.0 - long_term_memories.confidence) * (1.0 - excluded.confidence)),
+            related_entities = CASE
+                WHEN excluded.related_entities = '[]' THEN long_term_memories.related_entities
+                ELSE excluded.related_entities END,
+            mention_count = long_term_memories.mention_count + 1,
+            first_seen = CASE
+                WHEN long_term_memories.first_seen < excluded.first_seen
+                THEN long_term_memories.first_seen ELSE excluded.first_seen END,
+            last_seen = CASE
+                WHEN long_term_memories.last_seen > excluded.last_seen
+                THEN long_term_memories.last_seen ELSE excluded.last_seen END,
+            updated_at = excluded.updated_at,
+            source_message_id = COALESCE(excluded.source_message_id, long_term_memories.source_message_id)
+        WHERE long_term_memories.updated_at <= excluded.updated_at
+    """
+    result = _run_sql(
+        query,
+        (
+            user_id, clean_entity, clean_category, clean_key, entity_json, clean_content,
+            importance, confidence, now, now, now, source_message_id, correction,
+        ),
+        fetch="rowcount",
+    )
+    return bool(result and result > 0)
+
+
+def db_get_long_term_memories(
+    user_id: int,
+    entity_keys: Optional[List[str]] = None,
+    limit: int = 300,
+) -> List[Dict[str, Any]]:
+    """Load durable fact candidates after the user's latest /clear cutoff."""
+    cleared_at = db_get_cleared_at(user_id)
+    clauses = ["user_id = %s", "updated_at > %s"]
+    params: List[Any] = [user_id, cleared_at]
+    if entity_keys:
+        placeholders = ", ".join(["%s"] * len(entity_keys))
+        clauses.append(f"entity_key IN ({placeholders})")
+        params.extend(entity_keys)
+    params.append(max(1, min(int(limit), 1000)))
+    query = f"""
+        SELECT id, user_id, entity_key, category, fact_key, related_entities, content, importance,
+               confidence, mention_count, first_seen, last_seen, updated_at,
+               source_message_id, previous_content
+        FROM long_term_memories
+        WHERE {' AND '.join(clauses)}
+        ORDER BY importance DESC, last_seen DESC
+        LIMIT %s
+    """
+    rows = _run_sql(query, tuple(params), fetch="all") or []
+    columns = (
+        "id", "user_id", "entity_key", "category", "fact_key", "related_entities", "content",
+        "importance", "confidence", "mention_count", "first_seen", "last_seen",
+        "updated_at", "source_message_id", "previous_content",
+    )
+    if _USE_POSTGRES:
+        return [dict(zip(columns, row)) for row in rows]
+    return [dict(row) for row in rows]
+
+
+def db_get_messages_for_consolidation(
+    user_id: int,
+    keep_recent: int = 30,
+    batch_size: int = 50,
+    threshold: int = 25,
+) -> List[Dict[str, Any]]:
+    """Return one not-yet-summarized old message chunk, leaving recent turns untouched."""
+    cleared_at = db_get_cleared_at(user_id)
+    old_boundary = _run_sql(
+        """SELECT id FROM messages WHERE chat_id = %s AND created_at > %s
+           ORDER BY id DESC LIMIT 1 OFFSET %s""",
+        (user_id, cleared_at, max(1, keep_recent)),
+        fetch="one",
+    )
+    if not old_boundary:
+        return []
+    safe_upper_id = old_boundary[0] if _USE_POSTGRES else old_boundary["id"]
+
+    last_summary = _run_sql(
+        """SELECT MAX(end_message_id) AS end_id FROM progressive_memory_summaries
+           WHERE user_id = %s AND created_at > %s""",
+        (user_id, cleared_at),
+        fetch="one",
+    )
+    last_end_id = (last_summary[0] if _USE_POSTGRES else last_summary["end_id"]) if last_summary else None
+    last_end_id = int(last_end_id or 0)
+    rows = _run_sql(
+        """SELECT id, role, text, created_at, date_str FROM messages
+           WHERE chat_id = %s AND created_at > %s AND id > %s AND id <= %s
+           ORDER BY id ASC LIMIT %s""",
+        (user_id, cleared_at, last_end_id, safe_upper_id, max(1, min(batch_size, 100))),
+        fetch="all",
+    ) or []
+    if len(rows) < max(1, threshold):
+        return []
+    if _USE_POSTGRES:
+        return [
+            {"id": r[0], "role": r[1], "text": r[2], "created_at": r[3], "date_str": r[4]}
+            for r in rows
+        ]
+    return [dict(r) for r in rows]
+
+
+def db_save_progressive_summary(
+    user_id: int,
+    messages: List[Dict[str, Any]],
+    summary: str,
+    topics: str = "",
+    created_at: Optional[float] = None,
+) -> bool:
+    """Persist a bounded summary chunk with its message-ID range for incremental work."""
+    if not messages or not summary.strip():
+        return False
+    ordered = sorted(messages, key=lambda message: int(message["id"]))
+    start_id = int(ordered[0]["id"])
+    end_id = int(ordered[-1]["id"])
+    now = created_at if created_at is not None else time.time()
+    query = """
+        INSERT INTO progressive_memory_summaries (
+            user_id, start_message_id, end_message_id, start_date, end_date,
+            summary, topics, created_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (user_id, start_message_id, end_message_id) DO NOTHING
+    """
+    result = _run_sql(
+        query,
+        (
+            user_id, start_id, end_id,
+            str(ordered[0].get("date_str") or ""),
+            str(ordered[-1].get("date_str") or ""),
+            summary.strip()[:4000], topics.strip()[:1000], now,
+        ),
+        fetch="rowcount",
+    )
+    return bool(result and result > 0)
+
+
+def db_get_progressive_summaries(user_id: int, limit: int = 100) -> List[Dict[str, Any]]:
+    """Return stored older conversation chunks while honoring /clear."""
+    cleared_at = db_get_cleared_at(user_id)
+    rows = _run_sql(
+        """SELECT id, user_id, start_message_id, end_message_id, start_date,
+                  end_date, summary, topics, created_at
+           FROM progressive_memory_summaries
+           WHERE user_id = %s AND created_at > %s
+           ORDER BY end_message_id DESC LIMIT %s""",
+        (user_id, cleared_at, max(1, min(limit, 500))),
+        fetch="all",
+    ) or []
+    columns = (
+        "id", "user_id", "start_message_id", "end_message_id", "start_date",
+        "end_date", "summary", "topics", "created_at",
+    )
+    if _USE_POSTGRES:
+        return [dict(zip(columns, row)) for row in reversed(rows)]
+    return [dict(row) for row in reversed(rows)]
 
 
 # ──────────────────────────────────────────────
@@ -703,14 +1016,12 @@ def db_get_recent_summaries(user_id: int, limit: int = 7) -> List[Dict[str, Any]
 # ──────────────────────────────────────────────
 def db_get_cleared_at(chat_id: int) -> float:
     """Get timestamp of when user last cleared chat memory."""
-    if chat_id in _cleared_at_cache:
-        return _cleared_at_cache[chat_id]
-
+    # Read the durable marker each time so another worker/process cannot leave
+    # this process using a stale cutoff and exposing pre-clear data.
     query = "SELECT cleared_at FROM chat_clear_markers WHERE chat_id = %s"
     row = _run_sql(query, (chat_id,), fetch="one")
     if row:
         val = row[0] if is_postgres() else row["cleared_at"]
-        _cleared_at_cache[chat_id] = val
         return val
     return 0.0
 
@@ -718,88 +1029,129 @@ def db_get_cleared_at(chat_id: int) -> float:
 def db_clear_user_history(chat_id: int) -> None:
     """Mark history as cleared from this timestamp onwards, preserving records in DB."""
     now = time.time()
-    _cleared_at_cache[chat_id] = now
-    _in_memory_messages[chat_id] = [
-        msg for msg in _in_memory_messages[chat_id] if msg["created_at"] > now
-    ]
-
     query = """
         INSERT INTO chat_clear_markers (chat_id, cleared_at)
         VALUES (%s, %s)
-        ON CONFLICT (chat_id) DO UPDATE SET cleared_at = excluded.cleared_at
+        ON CONFLICT (chat_id) DO UPDATE SET cleared_at =
+            CASE
+                WHEN chat_clear_markers.cleared_at < excluded.cleared_at
+                THEN excluded.cleared_at
+                ELSE chat_clear_markers.cleared_at
+            END
     """
     _run_sql(query, (chat_id, now))
+    durable_cutoff = db_get_cleared_at(chat_id)
+
+    _in_memory_messages[chat_id] = [
+        msg for msg in _in_memory_messages[chat_id] if msg["created_at"] > durable_cutoff
+    ]
+    _facts_cache[chat_id] = [item for item in _facts_cache[chat_id] if item["created_at"] > durable_cutoff]
+    _in_memory_moods[chat_id] = [item for item in _in_memory_moods[chat_id] if item["at"] > durable_cutoff]
+    _in_memory_memories[chat_id] = [
+        item for item in _in_memory_memories[chat_id] if item["created_at"] > durable_cutoff
+    ]
+    _in_memory_summaries[chat_id] = {
+        key: item for key, item in _in_memory_summaries[chat_id].items()
+        if item["created_at"] > durable_cutoff
+    }
+    if _in_memory_profile_updated_at.get(chat_id, 0.0) <= durable_cutoff:
+        _in_memory_profiles.pop(chat_id, None)
+        _in_memory_profile_updated_at.pop(chat_id, None)
+    _in_memory_embeddings[chat_id] = [
+        item for item in _in_memory_embeddings[chat_id] if item["created_at"] > durable_cutoff
+    ]
 
 
 # ──────────────────────────────────────────────
 # Learned Facts (Legacy Compatibility)
 # ──────────────────────────────────────────────
-def db_save_fact(chat_id: int, fact: str, category: str = "general") -> bool:
+def db_save_fact(
+    chat_id: int,
+    fact: str,
+    category: str = "general",
+    created_at: Optional[float] = None,
+) -> bool:
     """Save a learned fact about the user. Returns True if newly added, False if duplicate."""
     fact_clean = fact.strip()
     if not fact_clean:
         return False
 
-    if fact_clean not in _facts_cache[chat_id]:
-        _facts_cache[chat_id].insert(0, fact_clean)
-
+    now = created_at if created_at is not None else time.time()
     query = """
         INSERT INTO facts (chat_id, fact, category, created_at)
         VALUES (%s, %s, %s, %s)
-        ON CONFLICT (chat_id, fact) DO NOTHING
+        ON CONFLICT (chat_id, fact) DO UPDATE SET
+            category = excluded.category,
+            created_at = excluded.created_at
+        WHERE facts.created_at <= excluded.created_at
     """
-    try:
-        res = _run_sql(query, (chat_id, fact_clean, category, time.time()), fetch="rowcount", raise_on_error=True)
-    except Exception as e:
-        # DB failure is not the same as "duplicate": the fact stays in the RAM cache only.
-        logger.warning(f"Fact kept in memory only (DB write failed): {e}")
-        return False
+    res = _run_sql(query, (chat_id, fact_clean, category, now), fetch="rowcount")
+    if res and res > 0:
+        existing = next((item for item in _facts_cache[chat_id] if item["fact"] == fact_clean), None)
+        if existing is None:
+            _facts_cache[chat_id].append({"fact": fact_clean, "created_at": now})
+        elif existing["created_at"] <= now:
+            existing["created_at"] = now
+        _facts_cache[chat_id].sort(key=lambda item: item["created_at"], reverse=True)
     return bool(res and res > 0)
 
 
 def db_get_facts(chat_id: int, limit: int = 15) -> List[str]:
     """Get saved/learned facts for a user instantly from memory cache or DB."""
-    if chat_id in _facts_cache and _facts_cache[chat_id]:
-        return _facts_cache[chat_id][:limit]
+    cleared_at = db_get_cleared_at(chat_id)
+    cached = [item for item in _facts_cache[chat_id] if item["created_at"] > cleared_at]
+    if cached:
+        return [item["fact"] for item in cached[:limit]]
 
-    query = "SELECT fact FROM facts WHERE chat_id = %s ORDER BY id DESC LIMIT %s"
-    rows = _run_sql(query, (chat_id, limit), fetch="all")
+    query = "SELECT fact, created_at FROM facts WHERE chat_id = %s AND created_at > %s ORDER BY id DESC LIMIT %s"
+    rows = _run_sql(query, (chat_id, cleared_at, limit), fetch="all")
     if rows is not None:
-        facts = [r[0] if is_postgres() else r["fact"] for r in rows]
-        _facts_cache[chat_id] = facts
-        return facts
+        cached_facts = [
+            {"fact": r[0], "created_at": r[1]} if _USE_POSTGRES
+            else {"fact": r["fact"], "created_at": r["created_at"]}
+            for r in rows
+        ]
+        _facts_cache[chat_id] = cached_facts
+        return [item["fact"] for item in cached_facts]
     return []
 
 
 def db_clear_facts(chat_id: int) -> None:
     """Clear learned facts for a user."""
-    _facts_cache[chat_id].clear()
     query = "DELETE FROM facts WHERE chat_id = %s"
     _run_sql(query, (chat_id,))
+    _facts_cache[chat_id].clear()
 
 
 # ──────────────────────────────────────────────
 # Mood Logging
 # ──────────────────────────────────────────────
-def db_log_mood(chat_id: int, mood_score: int, mood_label: str) -> None:
+def db_log_mood(
+    chat_id: int,
+    mood_score: int,
+    mood_label: str,
+    created_at: Optional[float] = None,
+) -> None:
     """Log a mood snapshot for a user (score 1-5, label e.g. 'happy', 'stressed')."""
-    now = time.time()
-    _in_memory_moods[chat_id].append({
-        "score": mood_score,
-        "label": mood_label,
-        "at": now,
-    })
+    now = created_at if created_at is not None else time.time()
 
     query = """
         INSERT INTO mood_logs (chat_id, mood_score, mood_label, created_at)
         VALUES (%s, %s, %s, %s)
     """
     _run_sql(query, (chat_id, mood_score, mood_label, now))
+    _in_memory_moods[chat_id].append({
+        "score": mood_score,
+        "label": mood_label,
+        "at": now,
+    })
 
 
 def db_get_mood_summary(chat_id: int, days: int = 7) -> List[Dict[str, Any]]:
     """Get mood logs for a user over the last N days."""
     since = time.time() - (days * 86400)
+    cleared_at = db_get_cleared_at(chat_id)
+    since = max(since, cleared_at)
     query = """
         SELECT mood_score, mood_label, created_at
         FROM mood_logs
@@ -822,10 +1174,13 @@ def db_get_mood_summary(chat_id: int, days: int = 7) -> List[Dict[str, Any]]:
 # ──────────────────────────────────────────────
 # User Profiles (Synthesized Long-Term Personality & Insights)
 # ──────────────────────────────────────────────
-def db_save_user_profile(user_id: int, profile: Dict[str, Any]) -> None:
+def db_save_user_profile(
+    user_id: int,
+    profile: Dict[str, Any],
+    updated_at: Optional[float] = None,
+) -> None:
     """Save or update synthesized long-term profile data for a user."""
-    now = time.time()
-    _in_memory_profiles[user_id] = profile
+    now = updated_at if updated_at is not None else time.time()
 
     profile_json = json.dumps(profile, ensure_ascii=False)
     query = """
@@ -834,26 +1189,47 @@ def db_save_user_profile(user_id: int, profile: Dict[str, Any]) -> None:
         ON CONFLICT (user_id) DO UPDATE SET
             profile_json = excluded.profile_json,
             updated_at = excluded.updated_at
+        WHERE user_profiles.updated_at <= excluded.updated_at
     """
-    _run_sql(query, (user_id, profile_json, now))
+    changed = _run_sql(query, (user_id, profile_json, now), fetch="rowcount")
+    if changed and now >= _in_memory_profile_updated_at.get(user_id, 0.0):
+        _in_memory_profiles[user_id] = profile
+        _in_memory_profile_updated_at[user_id] = now
 
 
 def db_get_user_profile(user_id: int) -> Dict[str, Any]:
     """Retrieve synthesized profile for a user, returning default dict if not found."""
-    if user_id in _in_memory_profiles:
+    cleared_at = db_get_cleared_at(user_id)
+    if (
+        user_id in _in_memory_profiles
+        and _in_memory_profile_updated_at.get(user_id, 0.0) > cleared_at
+    ):
         return _in_memory_profiles[user_id]
 
-    query = "SELECT profile_json FROM user_profiles WHERE user_id = %s"
-    row = _run_sql(query, (user_id,), fetch="one")
+    query = "SELECT profile_json, updated_at FROM user_profiles WHERE user_id = %s AND updated_at > %s"
+    row = _run_sql(query, (user_id, cleared_at), fetch="one")
     if row:
         raw_json = row[0] if _USE_POSTGRES else row["profile_json"]
+        updated_at = row[1] if _USE_POSTGRES else row["updated_at"]
         try:
             parsed = json.loads(raw_json)
             _in_memory_profiles[user_id] = parsed
+            _in_memory_profile_updated_at[user_id] = updated_at
             return parsed
         except Exception as e:
-            logger.warning(f"Failed to parse profile JSON for {user_id}: {e}")
+            logger.warning(
+                "user_profile_parse_failed user_id=%s exception_type=%s",
+                user_id,
+                type(e).__name__,
+            )
 
+    _in_memory_profiles.pop(user_id, None)
+    _in_memory_profile_updated_at.pop(user_id, None)
+
+    return _empty_profile()
+
+
+def _empty_profile() -> Dict[str, Any]:
     return {
         "personality_traits": [],
         "favorite_things": [],
@@ -884,12 +1260,17 @@ def db_save_embedding(
     text: str,
     vector: List[float],
     message_id: Optional[int] = None,
+    created_at: Optional[float] = None,
 ) -> None:
     """Save an embedding vector for a message or memory item."""
-    now = time.time()
+    now = created_at if created_at is not None else time.time()
     vec_json = json.dumps(vector)
 
-    _ensure_embeddings_loaded(user_id)
+    query = """
+        INSERT INTO message_embeddings (user_id, message_id, text, vector, created_at)
+        VALUES (%s, %s, %s, %s, %s)
+    """
+    _run_sql(query, (user_id, message_id, text, vec_json, now))
     _in_memory_embeddings[user_id].append({
         "user_id": user_id,
         "message_id": message_id,
@@ -897,46 +1278,14 @@ def db_save_embedding(
         "vector": vector,
         "created_at": now,
     })
-    if len(_in_memory_embeddings[user_id]) > _MAX_CACHED_EMBEDDINGS:
-        del _in_memory_embeddings[user_id][:-_MAX_CACHED_EMBEDDINGS]
-
-    query = """
-        INSERT INTO message_embeddings (user_id, message_id, text, vector, created_at)
-        VALUES (%s, %s, %s, %s, %s)
-    """
-    _run_sql(query, (user_id, message_id, text, vec_json, now))
 
 
-_MAX_CACHED_EMBEDDINGS = 300
-_embeddings_loaded: set = set()
-
-
-def _ensure_embeddings_loaded(user_id: int) -> None:
-    """Load persisted embeddings into the RAM cache once per user (before any append)."""
-    if user_id in _embeddings_loaded:
-        return
-    _embeddings_loaded.add(user_id)
-    query = """
-        SELECT id, message_id, text, vector, created_at
-        FROM message_embeddings
-        WHERE user_id = %s
-        ORDER BY id DESC
-        LIMIT %s
-    """
-    rows = _run_sql(query, (user_id, _MAX_CACHED_EMBEDDINGS), fetch="all")
-    loaded = []
-    for r in rows or []:
-        if _USE_POSTGRES:
-            mid, text, vec_raw, ts = r[1], r[2], r[3], r[4]
-        else:
-            mid, text, vec_raw, ts = r["message_id"], r["text"], r["vector"], r["created_at"]
-        try:
-            vec = json.loads(vec_raw) if isinstance(vec_raw, str) else vec_raw
-            loaded.append({"user_id": user_id, "message_id": mid, "text": text, "vector": vec, "created_at": ts})
-        except Exception as e:
-            logger.debug(f"Failed to parse embedding vector: {e}")
-    # DB rows are newest-first; cache is oldest-first. Keep any entries already appended.
-    _in_memory_embeddings[user_id] = list(reversed(loaded)) + _in_memory_embeddings.get(user_id, [])
+def db_prune_old_embeddings(days: int = 90) -> None:
+    """Delete embeddings older than `days` to keep the table and scans small."""
+    try:
+        _run_sql("DELETE FROM message_embeddings WHERE created_at < %s", (time.time() - days * 86400,))
+    except DatabaseOperationError:
+        pass
 
 
 def db_add_reminder(reminder_id: str, text: str, remind_at: float) -> bool:
@@ -945,10 +1294,9 @@ def db_add_reminder(reminder_id: str, text: str, remind_at: float) -> bool:
         _run_sql(
             "INSERT INTO reminders (id, text, remind_at, sent) VALUES (%s, %s, %s, 0)",
             (reminder_id, text, remind_at),
-            raise_on_error=True,
         )
         return True
-    except Exception:
+    except DatabaseOperationError:
         return False
 
 
@@ -956,8 +1304,8 @@ def db_get_pending_reminders() -> List[Dict[str, Any]]:
     """Return reminders that have not been delivered yet."""
     rows = _run_sql("SELECT id, text, remind_at FROM reminders WHERE sent = 0", fetch="all") or []
     return [
-        {"id": r[0], "text": r[1], "remind_at": r[2]} if not isinstance(r, dict)
-        else {"id": r["id"], "text": r["text"], "remind_at": r["remind_at"]}
+        {"id": r["id"], "text": r["text"], "remind_at": r["remind_at"]} if isinstance(r, dict)
+        else {"id": r[0], "text": r[1], "remind_at": r[2]}
         for r in rows
     ]
 
@@ -966,16 +1314,44 @@ def db_mark_reminder_sent(reminder_id: str) -> None:
     _run_sql("UPDATE reminders SET sent = 1 WHERE id = %s", (reminder_id,))
 
 
-def db_prune_old_embeddings(days: int = 90) -> None:
-    """Delete embeddings older than `days` to keep the table and scans small."""
-    cutoff = time.time() - days * 86400
-    _run_sql("DELETE FROM message_embeddings WHERE created_at < %s", (cutoff,))
+def db_get_embeddings_for_user(
+    user_id: int,
+    limit: int = SEMANTIC_SEARCH_CANDIDATE_LIMIT,
+) -> List[Dict[str, Any]]:
+    """Load a bounded persistent embedding window for vector similarity search."""
+    cleared_at = db_get_cleared_at(user_id)
+    query = """
+        SELECT id, message_id, text, vector, created_at
+        FROM message_embeddings
+        WHERE user_id = %s AND created_at > %s
+        ORDER BY created_at DESC, id DESC
+        LIMIT %s
+    """
+    safe_limit = max(1, min(int(limit), 10000))
+    rows = _run_sql(query, (user_id, cleared_at, safe_limit), fetch="all")
+    results = []
+    if rows:
+        for r in rows:
+            if _USE_POSTGRES:
+                mid, text, vec_raw, ts = r[1], r[2], r[3], r[4]
+            else:
+                mid, text, vec_raw, ts = r["message_id"], r["text"], r["vector"], r["created_at"]
+            try:
+                vec = json.loads(vec_raw) if isinstance(vec_raw, str) else vec_raw
+                results.append({
+                    "user_id": user_id,
+                    "message_id": mid,
+                    "text": text,
+                    "vector": vec,
+                    "created_at": ts,
+                })
+            except Exception as e:
+                logger.warning("embedding_parse_failed user_id=%s exception_type=%s", user_id, type(e).__name__)
 
+        _in_memory_embeddings[user_id] = list(reversed(results))
+        return results
 
-def db_get_embeddings_for_user(user_id: int, limit: int = 150) -> List[Dict[str, Any]]:
-    """Retrieve saved embeddings for a user to perform vector similarity search."""
-    _ensure_embeddings_loaded(user_id)
-    return _in_memory_embeddings.get(user_id, [])[-limit:]
+    return []
 
 
 def db_search_similar_messages(
@@ -988,7 +1364,7 @@ def db_search_similar_messages(
     Find top-k most semantically similar messages/memories for a user
     using cosine similarity on vector embeddings.
     """
-    embeddings = db_get_embeddings_for_user(user_id, limit=200)
+    embeddings = db_get_embeddings_for_user(user_id, limit=SEMANTIC_SEARCH_CANDIDATE_LIMIT)
     if not embeddings:
         return []
 
@@ -1006,4 +1382,3 @@ def db_search_similar_messages(
         {"score": score, "text": item["text"], "created_at": item["created_at"], "message_id": item.get("message_id")}
         for score, item in scored[:top_k]
     ]
-
