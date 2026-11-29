@@ -8,7 +8,7 @@ An intelligent, caring private companion bot created by Yuke specifically for hi
 
 The project has been refactored into a clean, modular, and maintainable architecture:
 
-* **`config.py`**: Centralized configuration, environment variable loading via `python-dotenv`, user IDs, model lists, scheduled dates, and the full "Miu" persona system prompt.
+* **`config.py`**: Centralized configuration, environment variable loading via `python-dotenv`, user IDs, model lists, scheduled dates, and the full "Mini Yuke" persona system prompt.
 * **`database.py`**: Persistent recent messages, canonical long-term facts, daily and progressive summaries, embeddings, and clear markers. Database failures are surfaced; the bot does not silently fall back to RAM-only storage.
 * **`ai_service.py`**: Gemini chat and model fallback, ranked bounded memory retrieval, progressive summarization, multimodal image and voice processing, emotional distress detection, and PDF generation.
 * **`bot.py`**: Telegram application initialization, private-chat and user-ID access checks, command and message handlers, cron scheduler, and health check web server.

@@ -819,8 +819,13 @@ def db_save_long_term_memory(
     explicit_correction: bool = False,
     source_message_id: Optional[int] = None,
     created_at: Optional[float] = None,
+    if_absent: bool = False,
 ) -> bool:
-    """Upsert a canonical fact, merging repeats and retaining explicit corrections."""
+    """Upsert a canonical fact, merging repeats and retaining explicit corrections.
+
+    With if_absent=True an existing (user, entity, key) row is left untouched,
+    which makes one-time copies from the legacy tables safe to re-run.
+    """
     clean_content = " ".join((content or "").split())[:1000]
     clean_entity = (entity_key or f"user:{user_id}").strip().lower()[:100]
     clean_category = re.sub(r"[^a-z0-9_-]+", "_", (category or "general").strip().lower())[:60]
@@ -868,6 +873,8 @@ def db_save_long_term_memory(
             source_message_id = COALESCE(excluded.source_message_id, long_term_memories.source_message_id)
         WHERE long_term_memories.updated_at <= excluded.updated_at
     """
+    if if_absent:
+        query = query.split("ON CONFLICT", 1)[0] + "ON CONFLICT (user_id, entity_key, fact_key) DO NOTHING"
     result = _run_sql(
         query,
         (

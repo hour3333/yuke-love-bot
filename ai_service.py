@@ -37,6 +37,9 @@ from config import (
     get_user_role,
     get_system_prompt_for_role,
     get_cambodia_date,
+    TIMEZONE,
+    is_ling_period_window,
+    LING_PERIOD_CARE_HINT,
     format_cambodia_time,
     RELAY_TO_LING_PATTERNS,
     AUTHORIZED_USER_IDS,
@@ -428,13 +431,11 @@ async def build_memory_context(
         return ""
     cutoff = await asyncio.to_thread(db_get_cleared_at, user_id)
     try:
+        # Learned knowledge lives only in long_term_memories; summaries are time-based recaps.
         tasks = [
-            asyncio.to_thread(db_get_facts, user_id, 100),
-            asyncio.to_thread(db_get_memories_for_user, user_id, limit=200),
             asyncio.to_thread(db_get_recent_summaries, user_id, limit=30),
             asyncio.to_thread(db_get_progressive_summaries, user_id, limit=100),
             asyncio.to_thread(db_get_long_term_memories, user_id, limit=300),
-            asyncio.to_thread(db_get_user_profile, user_id),
         ]
         if include_semantic and len((current_message or "").strip()) >= 4:
             tasks.append(semantic_search_history(user_id, current_message, top_k=20))
@@ -450,19 +451,16 @@ async def build_memory_context(
         database_error = next((result for result in results if isinstance(result, DatabaseOperationError)), None)
         if database_error:
             raise database_error
-        facts = results[0] if isinstance(results[0], list) else []
-        memories = results[1] if isinstance(results[1], list) else []
-        daily_summaries = results[2] if isinstance(results[2], list) else []
-        progressive_summaries = results[3] if isinstance(results[3], list) else []
-        long_term = results[4] if isinstance(results[4], list) else []
-        profile = results[5] if isinstance(results[5], dict) else {}
-        semantic_matches = results[6] if isinstance(results[6], list) else []
+        daily_summaries = results[0] if isinstance(results[0], list) else []
+        progressive_summaries = results[1] if isinstance(results[1], list) else []
+        long_term = results[2] if isinstance(results[2], list) else []
+        semantic_matches = results[3] if isinstance(results[3], list) else []
     except DatabaseOperationError:
         raise
     except Exception as exc:
         logger.warning("memory_context_fetch_failed user_id=%s exception_type=%s", user_id, type(exc).__name__)
-        facts, memories, daily_summaries, progressive_summaries = [], [], [], []
-        long_term, profile, semantic_matches = [], {}, []
+        daily_summaries, progressive_summaries = [], []
+        long_term, semantic_matches = [], []
 
     if await asyncio.to_thread(db_get_cleared_at, user_id) != cutoff:
         raise RequestClearedError("Memory was cleared during retrieval")
@@ -524,24 +522,10 @@ async def build_memory_context(
             item,
             semantic_by_text.get(_normalized_memory_text(str(item.get("content") or "")), 0.0),
         )
-    canonical_keys = {str(item.get("fact_key") or "").lower() for item in long_term}
-    for fact in facts:
-        if _default_fact_key(str(fact), "general") in canonical_keys:
-            continue
-        add_candidate("fact", str(fact), {"importance": 0.58, "confidence": 0.65, "entity_key": f"user:{user_id}"})
-    for item in memories:
-        if _default_fact_key(str(item.get("content") or ""), str(item.get("memory_type") or "general")) in canonical_keys:
-            continue
-        add_candidate(
-            "memory",
-            f"{item.get('content', '')} ({item.get('date_str', '')}; {item.get('memory_type', 'memory')})",
-            {**item, "importance": 0.55, "confidence": 0.65, "entity_key": f"user:{user_id}"},
-            semantic_by_text.get(_normalized_memory_text(str(item.get("content") or "")), 0.0),
-        )
     for item in semantic_matches:
         add_candidate("conversation", item.get("text", ""), {**item, "importance": 0.45, "confidence": 0.6, "entity_key": f"user:{user_id}"}, item.get("score", 0.0))
     for turn in (recent_history or [])[-8:]:
-        role_label = identity if turn.get("role") == "user" else "Miu"
+        role_label = identity if turn.get("role") == "user" else "Mini Yuke"
         add_candidate(
             "recent context",
             f"{role_label}: {turn.get('text', '')}",
@@ -560,17 +544,6 @@ async def build_memory_context(
             {**item, "importance": 0.52, "confidence": 0.75, "entity_key": f"user:{user_id}"},
             semantic_by_text.get(_normalized_memory_text(str(item.get("summary") or "")), 0.0),
         )
-
-    # Profile values are converted into short candidate statements rather than
-    # injecting the entire profile blob into the prompt.
-    for label, key in (
-        ("favorite", "favorite_things"),
-        ("ongoing topic", "ongoing_topics"),
-        ("recurring concern", "recurring_concerns"),
-        ("priority", "priorities"),
-    ):
-        for value in (profile.get(key) or [])[:15]:
-            add_candidate(label, str(value), {"importance": 0.52, "confidence": 0.6, "entity_key": f"user:{user_id}"})
 
     # Deduplicate across old/new stores by normalized text, keeping its best score.
     best_by_text: Dict[str, Dict[str, Any]] = {}
@@ -728,6 +701,10 @@ async def generate_companion_response(
             "⚠️ CURRENT SPEAKER: LINGLING (Ling) — Yuke's girlfriend, princess. "
             "Call her Ling or Lingling. NEVER call her Yuke or bro."
         )
+        now_local = datetime.now(TIMEZONE)
+        speaker_info += f" Now in Phnom Penh: {now_local.strftime('%A %d %B, %H:%M')}."
+        if is_ling_period_window(now_local.day):
+            speaker_info += " " + LING_PERIOD_CARE_HINT
     elif role in ("yuke", "owner"):
         speaker_info = (
             "⚠️ CURRENT SPEAKER: YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. "
@@ -922,6 +899,104 @@ def _default_fact_key(content: str, category: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text).strip("_")[:120] or "general_fact"
 
 
+
+def migrate_legacy_memories() -> int:
+    """
+    Copy knowledge from the legacy facts / important_memories / user_profiles
+    tables into long_term_memories (the single canonical store). Insert-if-absent,
+    so running it on every startup is harmless. Respects each user's clear marker.
+    """
+    copied = 0
+    for user_id in sorted(AUTHORIZED_USER_IDS):
+        try:
+            entity_key = _entity_memory_key(user_id, "self")
+            records: List[Dict[str, Any]] = []
+            for fact in db_get_facts(user_id, 1000):
+                text = str(fact or "").strip()
+                if text:
+                    records.append({"category": "general", "content": text, "importance": 0.6})
+            records.extend(_memory_item_records([
+                {"type": m.get("memory_type"), "content": m.get("content")}
+                for m in db_get_memories_for_user(user_id, limit=1000)
+            ]))
+            records.extend(_profile_memory_records(db_get_user_profile(user_id) or {}))
+            for record in records:
+                category = record["category"]
+                content = record["content"]
+                if db_save_long_term_memory(
+                    user_id,
+                    entity_key,
+                    category,
+                    str(record.get("key") or _default_fact_key(content, category)),
+                    content,
+                    related_entities=[entity_key],
+                    importance=float(record.get("importance", 0.6)),
+                    confidence=float(record.get("confidence", 0.65)),
+                    if_absent=True,
+                ):
+                    copied += 1
+        except Exception as exc:
+            logger.warning("legacy_memory_migration_failed user_id=%s exception_type=%s", user_id, type(exc).__name__)
+    if copied:
+        logger.info("legacy_memory_migration_copied count=%s", copied)
+    return copied
+
+
+# All learned knowledge lives in long_term_memories, tagged by category.
+# Default importance per category when the extractor gives none.
+CATEGORY_DEFAULT_IMPORTANCE: Dict[str, float] = {
+    "plan": 0.75, "problem": 0.75, "promise": 0.75, "request": 0.7, "concern": 0.7,
+    "favorite": 0.65, "detail": 0.62, "ongoing_topic": 0.6, "question": 0.56, "topic": 0.56,
+}
+
+
+def _profile_memory_records(profile_updates: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Turn profile list updates into canonical memory records (one per value)."""
+    mapping = (
+        ("favorite_things", "favorite", "Favorite"),
+        ("ongoing_topics", "ongoing_topic", "Ongoing topic"),
+        ("recurring_concerns", "concern", "Recurring concern"),
+    )
+    records: List[Dict[str, Any]] = []
+    for field, category, label in mapping:
+        values = (profile_updates or {}).get(field) or []
+        if isinstance(values, str):
+            values = [values]
+        for value in values if isinstance(values, list) else []:
+            text = " ".join(str(value or "").split())[:300]
+            if not text:
+                continue
+            slug = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")[:100]
+            records.append({
+                "entity": "self",
+                "category": category,
+                "key": f"{category}_{slug}",
+                "content": f"{label}: {text}",
+                "importance": CATEGORY_DEFAULT_IMPORTANCE[category],
+                "confidence": 0.7,
+            })
+    return records
+
+
+def _memory_item_records(items: List[Any]) -> List[Dict[str, Any]]:
+    """Turn typed memory items (plan, problem, topic, ...) into canonical memory records."""
+    records: List[Dict[str, Any]] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        m_type = str(item.get("type") or "").strip().lower()
+        content = str(item.get("content") or "").strip()
+        if m_type in ("topic", "detail", "question", "request", "plan", "problem") and content:
+            records.append({
+                "entity": "self",
+                "category": m_type,
+                "content": content,
+                "importance": CATEGORY_DEFAULT_IMPORTANCE[m_type],
+                "confidence": 0.7,
+            })
+    return records
+
+
 async def _save_structured_memory_records(
     user_id: int,
     records: List[Any],
@@ -940,6 +1015,7 @@ async def _save_structured_memory_records(
     allowed_categories = {
         "identity", "relationship", "preference", "date", "event", "plan", "promise",
         "personal_history", "topic", "general", "business", "education",
+        "detail", "question", "request", "problem", "favorite", "ongoing_topic", "concern",
     }
     for record in records or []:
         if isinstance(record, str):
@@ -950,7 +1026,10 @@ async def _save_structured_memory_records(
         if not content or content.upper() == "NONE":
             continue
         try:
-            importance = float(record.get("importance", 0.65 if explicit_request else 0.6))
+            default_importance = CATEGORY_DEFAULT_IMPORTANCE.get(
+                str(record.get("category") or "").strip().lower(), 0.65 if explicit_request else 0.6
+            )
+            importance = float(record.get("importance", default_importance))
             confidence = float(record.get("confidence", 0.7))
         except (TypeError, ValueError):
             continue
@@ -1154,13 +1233,7 @@ Output strictly valid JSON with this exact structure:
             except Exception as send_err:
                 logger.warning("distress_alert_failed user_id=%s exception_type=%s", user_id, type(send_err).__name__)
 
-        # 3. Save facts
-        for f in data.get("facts") or []:
-            if isinstance(f, str) and len(f.strip()) > 3 and "NONE" not in f.upper():
-                if not await _message_is_current(user_id, created_at):
-                    return
-                await asyncio.to_thread(db_save_fact, user_id, f.strip(), created_at=created_at)
-
+        # 3. Save everything learned into the single canonical memory store.
         # The canonical layer provides stable keys/entities and safely merges
         # repeated mentions. Keep compatibility with older Gemini JSON replies.
         long_term_records = data.get("long_term_memories") or []
@@ -1178,44 +1251,24 @@ Output strictly valid JSON with this exact structure:
             created_at=created_at,
         )
 
-        # 4. Save memories
-        today_date = get_cambodia_date(created_at)
-        for item in data.get("memories") or []:
-            if isinstance(item, dict) and item.get("type") and item.get("content"):
-                m_type = str(item["type"]).lower()
-                m_content = str(item["content"]).strip()
-                if m_type in ("topic", "detail", "question", "request", "plan", "problem") and m_content:
-                    if not await _message_is_current(user_id, created_at):
-                        return
-                    await asyncio.to_thread(
-                        db_save_memory_item,
-                        user_id,
-                        m_type,
-                        m_content,
-                        ling_message,
-                        today_date,
-                        created_at=created_at,
-                    )
+        # 4. Typed memories (plans, problems, topics, ...) -> canonical store
+        await _save_structured_memory_records(
+            user_id,
+            _memory_item_records(data.get("memories") or []),
+            ling_message,
+            source_message_id=source_message_id,
+            created_at=created_at,
+        )
 
-        # 5. Update user profile
+        # 5. Profile updates (favorites, ongoing topics, concerns) -> canonical store
         prof_updates = data.get("profile_updates") or {}
         if prof_updates and any(prof_updates.values()):
-            if not await _message_is_current(user_id, created_at):
-                return
-            current_profile = await asyncio.to_thread(db_get_user_profile, user_id)
-            for k in ("favorite_things", "ongoing_topics", "recurring_concerns"):
-                new_vals = prof_updates.get(k) or []
-                if isinstance(new_vals, str):
-                    new_vals = [new_vals]
-                new_vals = [v.strip() for v in new_vals if isinstance(v, str) and v.strip()] if isinstance(new_vals, list) else []
-                existing = [v for v in (current_profile.get(k) or []) if isinstance(v, str)]
-                merged = list(dict.fromkeys(existing + [v for v in new_vals if v and v not in existing]))
-                current_profile[k] = merged[-15:]
-            await asyncio.to_thread(
-                db_save_user_profile,
+            await _save_structured_memory_records(
                 user_id,
-                current_profile,
-                updated_at=created_at,
+                _profile_memory_records(prof_updates),
+                ling_message,
+                source_message_id=source_message_id,
+                created_at=created_at,
             )
 
     except RequestClearedError:
@@ -1367,10 +1420,6 @@ async def extract_and_save_facts(
                  "importance": 0.65, "confidence": 0.65}
                 for line in output.splitlines() if line.strip().upper().startswith("FACT:")
             ]
-        for record in records:
-            fact = record if isinstance(record, str) else (record.get("content") or record.get("fact", "")) if isinstance(record, dict) else ""
-            if fact and str(fact).strip() and "NONE" not in str(fact).upper():
-                await asyncio.to_thread(db_save_fact, target_user_id, str(fact).strip(), created_at=created_at)
         await _save_structured_memory_records(
             target_user_id,
             records,
@@ -1594,7 +1643,7 @@ async def _consolidate_older_conversation_locked(
             return False
         transcript_lines = []
         for item in messages:
-            role_name = "User" if item.get("role") == "user" else "Miu"
+            role_name = "User" if item.get("role") == "user" else "Mini Yuke"
             # Keep the summary input bounded even if an old message was unusually long.
             transcript_lines.append(
                 f"[{item.get('date_str') or ''}][message {item.get('id')}][{role_name}] "
@@ -1793,13 +1842,10 @@ async def answer_yuke_query_about_ling(
             seen_ids.add(mid)
             combined_messages.append(m)
 
-    # Fetch memories, summaries, and profile
-    memories = await asyncio.to_thread(db_get_memories_for_user, ling_id, limit=25)
+    # Fetch the canonical memory store and summaries
     summaries = await asyncio.to_thread(db_get_recent_summaries, ling_id, limit=7)
     long_term_memories = await asyncio.to_thread(db_get_long_term_memories, ling_id, limit=300)
     progressive_summaries = await asyncio.to_thread(db_get_progressive_summaries, ling_id, limit=100)
-    learned_facts = await asyncio.to_thread(db_get_facts, ling_id, 100)
-    profile = await asyncio.to_thread(db_get_user_profile, ling_id)
 
     current_ling_cutoff = await asyncio.to_thread(db_get_cleared_at, ling_id)
     if current_ling_cutoff != ling_clear_cutoff:
@@ -1810,8 +1856,7 @@ async def answer_yuke_query_about_ling(
         raise RequestClearedError("Yuke history was cleared during retrieval")
 
     # Check if there is literally no recorded data for Lingling
-    has_profile = bool(profile and any(profile.get(k) for k in ("personality_traits", "favorite_things", "ongoing_topics", "recurring_concerns")))
-    if not combined_messages and not memories and not summaries and not semantic_matches and not long_term_memories and not progressive_summaries and not learned_facts and not has_profile:
+    if not combined_messages and not summaries and not semantic_matches and not long_term_memories and not progressive_summaries:
         return "I checked our conversation history bro, and Lingling hasn't texted me yet or there are no recorded messages from her."
 
     # Build evidence document

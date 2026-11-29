@@ -10,7 +10,7 @@ import sqlite3
 import sys
 import time
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 import pytest
@@ -163,17 +163,6 @@ def test_regex_patterns():
             relay_match = m.group(1).strip()
             break
     assert relay_match == "I'm heading home now"
-
-
-def test_milestone_math():
-    """Verify relationship milestone calculation logic."""
-    start_date = date(config.RELATIONSHIP_START_YEAR, config.RELATIONSHIP_START_MONTH, config.RELATIONSHIP_START_DAY)
-    assert start_date == date(2025, 9, 19)
-
-    # Exactly 50 days later
-    day_50 = date.fromordinal(start_date.toordinal() + 50)
-    assert (day_50 - start_date).days == 50
-    assert (day_50 - start_date).days % 50 == 0
 
 
 def test_pdf_text_cleaner():
@@ -527,7 +516,14 @@ def test_answer_yuke_query_grounded_and_no_fabrication():
 
         with patch("ai_service.db_search_messages_by_date", return_value=mock_messages), \
              patch("ai_service.db_get_recent_messages_with_dates", return_value=mock_messages), \
-             patch("ai_service.db_get_memories_for_user", return_value=mock_memories), \
+             patch("ai_service.db_get_long_term_memories", return_value=[
+                 {
+                     "content": m["content"], "category": m["memory_type"], "fact_key": "studying_biology",
+                     "entity_key": f"user:{config.GIRLFRIEND_USER_ID}", "importance": 0.6, "confidence": 0.7,
+                     "last_seen": time.time(), "updated_at": time.time(),
+                 }
+                 for m in mock_memories
+             ]), \
              patch("ai_service.db_get_recent_summaries", return_value=[]), \
              patch("ai_service.generate_gemini_response", mock_gen):
             
@@ -735,18 +731,24 @@ def test_analyze_ling_message_holistically():
             bot=mock_bot
         ))
 
-        # Check facts saved
-        facts = database.db_get_facts(uid)
-        assert any("accounting exam on Friday" in f for f in facts)
+        # Everything learned lands in the single canonical store, tagged by category.
+        ltm = database.db_get_long_term_memories(uid)
+        by_category = {}
+        for m in ltm:
+            by_category.setdefault(m["category"], []).append(m["content"])
+        assert any("accounting exam on Friday" in c for c in by_category.get("general", []))
+        assert any("chapter 5" in c for c in by_category.get("problem", []))
+        assert any("until Friday" in c for c in by_category.get("plan", []))
+        assert any("accounting exam" in c for c in by_category.get("ongoing_topic", []))
+        assert any("exam anxiety" in c for c in by_category.get("concern", []))
+        # Plans/problems outrank small talk.
+        importance = {m["category"]: m["importance"] for m in ltm}
+        assert importance["problem"] > importance["ongoing_topic"]
 
-        # Check memories saved
-        mems = database.db_get_memories_for_user(uid)
-        assert any("chapter 5" in m["content"] for m in mems)
-
-        # Check profile updated
-        prof = database.db_get_user_profile(uid)
-        assert "accounting exam" in prof.get("ongoing_topics", [])
-        assert "exam anxiety" in prof.get("recurring_concerns", [])
+        # Legacy tables are no longer written.
+        assert database.db_get_facts(uid) == []
+        assert database.db_get_memories_for_user(uid) == []
+        assert not database.db_get_user_profile(uid).get("ongoing_topics")
 
 
 def test_private_authorization_requires_user_and_private_chat():
@@ -1518,3 +1520,111 @@ def test_reminders_persistence_and_parsing():
     assert any(r["id"] == rid for r in database.db_get_pending_reminders())
     database.db_mark_reminder_sent(rid)
     assert not any(r["id"] == rid for r in database.db_get_pending_reminders())
+
+
+# ──────────────────────────────────────────────
+# Ling care: period window & proactive check-ins
+# ──────────────────────────────────────────────
+def _pp_ts(year, month, day, hour, minute=0):
+    return config.TIMEZONE.localize(datetime(year, month, day, hour, minute)).timestamp()
+
+
+def _setup_checkin(monkeypatch, messages):
+    import bot
+
+    monkeypatch.setattr(bot, "_checkin_state", {"next_at": None, "sent_at": []})
+    monkeypatch.setattr(bot, "_random_checkin_gap_seconds", lambda: 90 * 60)
+    monkeypatch.setattr(bot, "db_get_recent_messages_with_dates", lambda uid, limit=20: list(messages))
+    monkeypatch.setattr(bot, "db_get_cleared_at", lambda uid: 0.0)
+    generate = AsyncMock(return_value="hey ling, what did you eat today? 🍜")
+    monkeypatch.setattr(bot, "generate_companion_response", generate)
+    telegram_bot = MagicMock()
+    telegram_bot.send_message = AsyncMock()
+    return bot, generate, telegram_bot
+
+
+def test_ling_period_window_is_20th_to_25th():
+    assert not config.is_ling_period_window(19)
+    assert all(config.is_ling_period_window(d) for d in range(20, 26))
+    assert not config.is_ling_period_window(26)
+
+
+def test_checkin_directive_adds_period_care_only_in_window():
+    import bot
+
+    in_window = bot._checkin_directive(datetime.fromtimestamp(_pp_ts(2026, 12, 22, 14), config.TIMEZONE))
+    outside = bot._checkin_directive(datetime.fromtimestamp(_pp_ts(2026, 12, 10, 14), config.TIMEZONE))
+    assert config.LING_PERIOD_CARE_HINT in in_window
+    assert config.LING_PERIOD_CARE_HINT not in outside
+    assert "ONE curious question" in outside
+
+
+def test_checkin_not_sent_outside_waking_hours(monkeypatch):
+    import asyncio
+
+    bot, generate, telegram_bot = _setup_checkin(monkeypatch, [])
+    assert asyncio.run(bot.maybe_send_ling_checkin(telegram_bot, now=_pp_ts(2026, 12, 10, 23, 30))) is False
+    assert asyncio.run(bot.maybe_send_ling_checkin(telegram_bot, now=_pp_ts(2026, 12, 10, 8, 30))) is False
+    generate.assert_not_awaited()
+
+
+def test_checkin_sent_when_due_then_paced(monkeypatch):
+    import asyncio
+
+    now = _pp_ts(2026, 12, 10, 15)
+    msgs = [{"role": "user", "text": "hi", "created_at": now - 3 * 3600}]
+    bot, generate, telegram_bot = _setup_checkin(monkeypatch, msgs)
+
+    assert asyncio.run(bot.maybe_send_ling_checkin(telegram_bot, now=now)) is True
+    assert telegram_bot.send_message.await_args.kwargs["chat_id"] == config.GIRLFRIEND_USER_ID
+    # A few minutes later it is not due again yet.
+    assert asyncio.run(bot.maybe_send_ling_checkin(telegram_bot, now=now + 10 * 60)) is False
+    assert generate.await_count == 1
+
+
+def test_checkin_skipped_when_ling_chatted_recently(monkeypatch):
+    import asyncio
+
+    now = _pp_ts(2026, 12, 10, 15)
+    msgs = [{"role": "user", "text": "hi", "created_at": now - 20 * 60}]
+    bot, generate, telegram_bot = _setup_checkin(monkeypatch, msgs)
+    assert asyncio.run(bot.maybe_send_ling_checkin(telegram_bot, now=now)) is False
+    generate.assert_not_awaited()
+
+
+def test_checkin_goes_quiet_after_two_unanswered(monkeypatch):
+    import asyncio
+
+    start = _pp_ts(2026, 12, 10, 10)
+    msgs = [{"role": "user", "text": "hi", "created_at": start - 3 * 3600}]
+    bot, generate, telegram_bot = _setup_checkin(monkeypatch, msgs)
+
+    assert asyncio.run(bot.maybe_send_ling_checkin(telegram_bot, now=start)) is True
+    assert asyncio.run(bot.maybe_send_ling_checkin(telegram_bot, now=start + 2 * 3600)) is True
+    # Two ignored check-ins: stays quiet even when the next one would be due.
+    assert asyncio.run(bot.maybe_send_ling_checkin(telegram_bot, now=start + 4 * 3600)) is False
+    assert generate.await_count == 2
+
+    # She replies (long enough ago not to count as "just chatting") -> check-ins resume.
+    msgs.append({"role": "user", "text": "sorry was busy", "created_at": start + 4 * 3600 + 60})
+    later = start + 4 * 3600 + 2 * 3600
+    assert asyncio.run(bot.maybe_send_ling_checkin(telegram_bot, now=later)) is True
+
+
+def test_migrate_legacy_memories_copies_once(monkeypatch):
+    uid = 77880011
+    monkeypatch.setattr(ai_service, "AUTHORIZED_USER_IDS", frozenset({uid}))
+    database.db_save_fact(uid, "Loves Khmer noodles")
+    database.db_save_memory_item(uid, "plan", "Visit grandma on Sunday", "going to grandma sunday", "2026-11-29")
+    database.db_save_user_profile(uid, {"favorite_things": ["iced latte"], "ongoing_topics": [], "recurring_concerns": []})
+
+    first = ai_service.migrate_legacy_memories()
+    second = ai_service.migrate_legacy_memories()
+
+    ltm = database.db_get_long_term_memories(uid)
+    contents = {m["content"]: m for m in ltm}
+    assert first == 3 and second == 0
+    assert "Loves Khmer noodles" in contents
+    assert contents["Visit grandma on Sunday"]["category"] == "plan"
+    assert contents["Favorite: iced latte"]["category"] == "favorite"
+    assert all(m["mention_count"] == 1 for m in ltm)

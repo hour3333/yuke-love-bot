@@ -9,6 +9,7 @@ Enforces strict user identity based on Telegram user_id.
 """
 
 import re
+import random
 import time
 import uuid
 import asyncio
@@ -20,7 +21,6 @@ from html import escape
 from telegram import Update, Bot
 from telegram.ext import (
     ApplicationBuilder,
-    CommandHandler,
     MessageHandler,
     filters,
     ContextTypes,
@@ -34,14 +34,20 @@ from config import (
     GEMINI_API_KEY,
     PORT,
     TIMEZONE,
+    CHECKIN_START_HOUR,
+    CHECKIN_END_HOUR,
+    CHECKIN_MIN_GAP_MINUTES,
+    CHECKIN_MAX_GAP_MINUTES,
+    CHECKIN_RECENT_ACTIVITY_MINUTES,
+    CHECKIN_MAX_UNANSWERED,
+    CHECKIN_POLL_MINUTES,
+    LING_PERIOD_CARE_HINT,
+    is_ling_period_window,
     OWNER_USER_ID,
     GIRLFRIEND_USER_ID,
     AUTHORIZED_USER_IDS,
     get_user_role,
     get_system_prompt_for_role,
-    RELATIONSHIP_START_YEAR,
-    RELATIONSHIP_START_MONTH,
-    RELATIONSHIP_START_DAY,
     PDF_PATTERNS,
     HOW_IS_LING_PATTERNS,
     RELAY_TO_LING_PATTERNS,
@@ -56,7 +62,9 @@ from database import (
     db_mark_reminder_sent,
     db_clear_user_history,
     db_get_cleared_at,
+    db_get_recent_messages_with_dates,
     db_get_facts,
+    db_get_long_term_memories,
     db_get_mood_summary,
     db_record_user,
     db_save_message,
@@ -76,6 +84,7 @@ from ai_service import (
     answer_yuke_query_about_ling,
     analyze_ling_message_holistically,
     consolidate_older_conversation,
+    migrate_legacy_memories,
     _RATE_LIMIT_WINDOW,
 )
 
@@ -255,7 +264,8 @@ async def send_daily_affirmation(bot: Bot) -> None:
     logger.info("Sending daily affirmation to Ling...")
     try:
         clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
-        facts = await asyncio.to_thread(db_get_facts, GIRLFRIEND_USER_ID, limit=10)
+        memories = await asyncio.to_thread(db_get_long_term_memories, GIRLFRIEND_USER_ID, limit=10)
+        facts = [str(m.get("content") or "") for m in memories if m.get("content")]
         facts_context = ""
         if facts:
             facts_context = f"Things you know about her recently: {'; '.join(facts[:5])}. Use this to make the affirmation feel personal, not generic."
@@ -282,130 +292,80 @@ async def send_daily_affirmation(bot: Bot) -> None:
         logger.error("scheduled_message_failed operation=daily_affirmation exception_type=%s", type(e).__name__)
 
 
-async def send_monthly_anniversary(bot: Bot) -> None:
-    """Send a sweet monthly anniversary message on the 19th of every month."""
-    logger.info("Sending monthly anniversary message...")
+# Pacing state for proactive check-ins (in memory; resets harmlessly on restart).
+_checkin_state: dict = {"next_at": None, "sent_at": []}
+
+
+def _random_checkin_gap_seconds() -> float:
+    return random.uniform(CHECKIN_MIN_GAP_MINUTES, CHECKIN_MAX_GAP_MINUTES) * 60
+
+
+def _checkin_directive(now_local: datetime) -> str:
+    directive = (
+        "You are texting Ling first — she did not just message you. Send a short, natural check-in, "
+        "like a caring friend who was thinking about her. Ask ONE curious question to get to know her "
+        "better or follow up on something she told you before (her day, food, feelings, classes, friends, "
+        "what she's watching, her dreams). Don't repeat a question you asked recently. "
+        "Mentioning Khmer noodles (num banh chok) is fine once in a while, not every time. "
+        f"It is {now_local.strftime('%A %H:%M')} in Phnom Penh — fit the time of day. "
+        "One or two sentences, no lists."
+    )
+    if is_ling_period_window(now_local.day):
+        directive += " " + LING_PERIOD_CARE_HINT
+    return directive
+
+
+async def maybe_send_ling_checkin(bot: Bot, now: float | None = None) -> bool:
+    """
+    Poll-driven proactive check-in for Ling. Sends at most one message, every
+    60–120 minutes, only during waking hours, never right after she chatted,
+    and stays quiet after CHECKIN_MAX_UNANSWERED ignored check-ins.
+    Returns True when a check-in was sent.
+    """
+    now = time.time() if now is None else now
+    now_local = datetime.fromtimestamp(now, TIMEZONE)
+    if not (CHECKIN_START_HOUR <= now_local.hour < CHECKIN_END_HOUR):
+        return False
     try:
+        recent = await asyncio.to_thread(db_get_recent_messages_with_dates, GIRLFRIEND_USER_ID, 20)
+        last_user_at = max((float(m["created_at"]) for m in recent if m.get("role") == "user"), default=0.0)
+        last_any_at = max((float(m["created_at"]) for m in recent), default=0.0)
+
+        # She is actively chatting: no need to poke her, push the next check-in out.
+        if now - last_user_at < CHECKIN_RECENT_ACTIVITY_MINUTES * 60:
+            _checkin_state["next_at"] = now + _random_checkin_gap_seconds()
+            return False
+
+        sent_at = [t for t in _checkin_state["sent_at"] if t > last_user_at]
+        _checkin_state["sent_at"] = sent_at
+        if len(sent_at) >= CHECKIN_MAX_UNANSWERED:
+            return False
+
+        if _checkin_state["next_at"] is None:
+            _checkin_state["next_at"] = max(last_any_at, now - CHECKIN_MAX_GAP_MINUTES * 60) + _random_checkin_gap_seconds()
+        if now < _checkin_state["next_at"]:
+            return False
+
         clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
-        start_date = date(RELATIONSHIP_START_YEAR, RELATIONSHIP_START_MONTH, RELATIONSHIP_START_DAY)
-        today = date.today()
-        months = (today.year - start_date.year) * 12 + (today.month - start_date.month)
-        directive = (
-            f"Today is the 19th — exactly {months} month{'s' if months != 1 else ''} since Yuke and Ling got together on September 19, 2025! "
-            "Send a sweet, warm message celebrating this monthly milestone. "
-            "Make it feel special but natural — not too formal. "
-            "Remind her how beautiful their journey has been and how proud Yuke is of their love. "
-            "Keep it heartfelt and concise."
-        )
         msg = await generate_companion_response(
             chat_id=GIRLFRIEND_USER_ID,
             user_message="",
-            system_directive=directive,
+            system_directive=_checkin_directive(now_local),
             save_to_history=True,
             user_id=GIRLFRIEND_USER_ID,
+            created_at=now,
             clear_cutoffs={GIRLFRIEND_USER_ID: clear_cutoff},
         )
-        if not await _ling_clear_cutoff_matches(clear_cutoff):
-            return
+        _checkin_state["next_at"] = now + _random_checkin_gap_seconds()
+        if msg is None or not await _ling_clear_cutoff_matches(clear_cutoff):
+            return False
         await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
-        logger.info("scheduled_message_sent operation=monthly_anniversary")
+        _checkin_state["sent_at"].append(now)
+        logger.info("scheduled_message_sent operation=ling_checkin")
+        return True
     except Exception as e:
-        logger.error("scheduled_message_failed operation=monthly_anniversary exception_type=%s", type(e).__name__)
-
-
-async def check_relationship_milestones(bot: Bot) -> None:
-    """Check if today is a 50-day milestone and celebrate it."""
-    try:
-        start_date = date(RELATIONSHIP_START_YEAR, RELATIONSHIP_START_MONTH, RELATIONSHIP_START_DAY)
-        today = date.today()
-        days_together = (today - start_date).days
-        if days_together > 0 and days_together % 50 == 0:
-            clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
-            logger.info("relationship_milestone_message_sent")
-            directive = (
-                f"Today is a very special day — Yuke and Ling have been together for exactly {days_together} days! "
-                "Send a beautiful, genuine celebration message to Ling. "
-                "Make her feel how magical this milestone is. Remind her that every single day with Yuke is a blessing. "
-                "Keep it warm and joyful — not too long, but full of heart."
-            )
-            msg = await generate_companion_response(
-                chat_id=GIRLFRIEND_USER_ID,
-                user_message="",
-                system_directive=directive,
-                save_to_history=True,
-                user_id=GIRLFRIEND_USER_ID,
-                clear_cutoffs={GIRLFRIEND_USER_ID: clear_cutoff},
-            )
-            if not await _ling_clear_cutoff_matches(clear_cutoff):
-                return
-            await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
-            # Also notify Owner
-            await bot.send_message(
-                chat_id=OWNER_USER_ID,
-                text=f"🎉 Bro! You and Ling have been together for {days_together} days today! I already sent her something sweet 💕",
-            )
-    except Exception as e:
-        logger.error("scheduled_message_failed operation=milestone_check exception_type=%s", type(e).__name__)
-
-
-async def send_ling_birthday(bot: Bot) -> None:
-    """Send a magical birthday message to Ling on January 6."""
-    logger.info("🎂 Sending Ling's birthday message!")
-    try:
-        clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
-        directive = (
-            "TODAY IS LING'S BIRTHDAY — January 6! 🎂🎉 "
-            "Send her the most beautiful, heartfelt, joyful birthday message. "
-            "Make her feel like the most special princess in the world. "
-            "Remind her that Yuke loves her so deeply and is so grateful she was born. "
-            "Make it emotional but not overdone — genuine and from the heart. "
-            "You can be a little extra today — it's her birthday! 🎈"
-        )
-        msg = await generate_companion_response(
-            chat_id=GIRLFRIEND_USER_ID,
-            user_message="",
-            system_directive=directive,
-            save_to_history=True,
-            user_id=GIRLFRIEND_USER_ID,
-            clear_cutoffs={GIRLFRIEND_USER_ID: clear_cutoff},
-        )
-        if not await _ling_clear_cutoff_matches(clear_cutoff):
-            return
-        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
-        await bot.send_message(
-            chat_id=OWNER_USER_ID,
-            text="🎂 Yuke!! Today is Ling's birthday! Go make her feel like the princess she is 💕 I already sent her a message from us 🎉",
-        )
-        logger.info("Ling's birthday message sent! 🎂")
-    except Exception as e:
-        logger.error("scheduled_message_failed operation=ling_birthday exception_type=%s", type(e).__name__)
-
-
-async def send_yuke_birthday(bot: Bot) -> None:
-    """Send a birthday message about Yuke to Ling on December 23."""
-    logger.info("🎂 Yuke's birthday! Notifying Ling...")
-    try:
-        clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
-        directive = (
-            "TODAY IS YUKE'S BIRTHDAY — December 23! 🎂🎉 "
-            "Send Ling a sweet message reminding her it's Lyhour's special day. "
-            "Encourage her to do something sweet for him and remind her how lucky he is to have her in his life. "
-            "Keep it warm and loving."
-        )
-        msg = await generate_companion_response(
-            chat_id=GIRLFRIEND_USER_ID,
-            user_message="",
-            system_directive=directive,
-            save_to_history=True,
-            user_id=GIRLFRIEND_USER_ID,
-            clear_cutoffs={GIRLFRIEND_USER_ID: clear_cutoff},
-        )
-        if not await _ling_clear_cutoff_matches(clear_cutoff):
-            return
-        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
-        logger.info("Yuke's birthday notification sent to Ling! 🎂")
-    except Exception as e:
-        logger.error("scheduled_message_failed operation=yuke_birthday exception_type=%s", type(e).__name__)
+        logger.error("scheduled_message_failed operation=ling_checkin exception_type=%s", type(e).__name__)
+        return False
 
 
 async def send_weekly_mood_report(bot: Bot) -> None:
@@ -474,7 +434,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "/miss — Send 'I miss you' to Ling 💕\n"
             "/remind — Schedule a reminder for Ling ⏰\n"
             "/memory — Revisit a special memory 📖\n"
-            "/website — View anniversary website 🌐\n"
             "/clear — Fresh conversation start 🔄\n"
             "/whoami — Check your Telegram ID & role 🆔\n"
             "/help — Show all commands"
@@ -482,7 +441,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     else:
         welcome = (
             "hey!! 👋\n\n"
-            "i'm Miu — Yuke introduced me to you lol\n"
+            "i'm Mini Yuke — Yuke introduced me to you lol\n"
             "basically here to keep you company when he's busy 😊\n\n"
             "Commands:\n"
             "/callyuke — Tell Yuke you want a call 📞\n"
@@ -490,7 +449,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "/yuke — Hear something sweet about Yuke ❤️\n"
             "/cheer — Need a pick-me-up ✨\n"
             "/pdf — Save notes as PDF 📄\n"
-            "/website — View our anniversary website 🌐\n"
             "/clear — Fresh start 🔄\n"
             "/whoami — Check your Telegram ID & role 🆔\n\n"
             "we can talk about literally anything\n"
@@ -508,7 +466,6 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "👑 <b>Owner Commands (Yuke):</b>\n\n"
             "/report — Get an update on how Ling is doing 📊\n"
             "/miss — Send 'I miss you' to Ling 💕\n"
-            "/website — Open 1-Year Anniversary website 🌐\n"
             "/pdf — Export notes or math solution as PDF 📄\n"
             "/memory — Revisit a special relationship moment 📖\n"
             "/clear — Fresh start for conversation 🔄\n"
@@ -523,7 +480,6 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "/yuke — Hear something sweet about Yuke ❤️\n"
             "/cheer — Need comforting or cheering up ✨\n"
             "/pdf — Export notes or study guide as PDF 📄\n"
-            "/website — Open our 1-Year Anniversary website 🌐\n"
             "/memory — Revisit a special memory 📖\n"
             "/clear — Fresh start for our chat 🔄\n"
             "/whoami — Show your Telegram User ID and role 🆔\n\n"
@@ -687,8 +643,7 @@ async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     """Handle /memory command — share special memories."""
     await update.effective_message.chat.send_action("typing")
     directive = (
-        "Share a sweet, nostalgic reflection on Yuke and Ling's story — like their first date "
-        "walking at RUPP and having lunch, saying I love you at the same time, or long-distance calls."
+        "Share a short, warm, sweet message. Do not invent or recall specific shared memories."
     )
     response = await generate_companion_response(
         chat_id=update.effective_chat.id,
@@ -791,30 +746,6 @@ async def ling_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"📊 <b>Ling Status Report:</b>\n\n{escape(report)}",
         parse_mode="HTML",
     )
-
-
-@private_authorized_only
-async def website_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /website or /anniversary command — send link to the 1-Year Anniversary website."""
-    role = get_user_role(update.effective_user.id)
-    if role in ("lingling", "girlfriend"):
-        text = (
-            "✨ *Our 1-Year Anniversary Website* 💕\n\n"
-            "Lyhour made something very special for you, Lingling! "
-            "365 days of our love story — from our first date at RUPP to late-night calls, "
-            "inside jokes, and memories across all 12 months. ❤️\n\n"
-            "🌐 *Open our website here:*\n"
-            "https://hour3333.github.io/yukelingling.love/\n\n"
-            "Happy 1-Year Anniversary, princess! 🥂✨"
-        )
-    else:
-        text = (
-            "✨ *1-Year Anniversary Website* 💕\n\n"
-            "Here is the link to you and Ling's website:\n"
-            "🌐 https://hour3333.github.io/yukelingling.love/\n\n"
-            "Happy 1-Year Anniversary! 365 days of you two together! ❤️"
-        )
-    await update.effective_message.reply_text(text, parse_mode="Markdown")
 
 
 # ──────────────────────────────────────────────
@@ -1342,28 +1273,15 @@ def main() -> None:
 
     # Initialize Database
     init_db()
+    # Fold legacy memory tables into the single long-term memory store (idempotent).
+    migrate_legacy_memories()
 
     # Async Scheduler for Daily & Monthly Companion Milestones
     scheduler = AsyncIOScheduler(timezone=TIMEZONE)
 
     async def post_init(application) -> None:
-        # Register Bot Commands Menu in Telegram UI
-        await application.bot.set_my_commands([
-            ("start",       "Start chatting"),
-            ("miss",        "Send 'I miss you' to the other person 💕"),
-            ("callyuke",    "Tell Yuke you want a call 📞 (Ling only)"),
-            ("report",      "Get a mood report on Ling 📊 (Yuke only)"),
-            ("remind",      "Schedule a reminder for Ling ⏰ (Yuke only)"),
-            ("pdf",         "Export notes or solution as PDF 📄"),
-            ("yuke",        "Hear something sweet about Yuke"),
-            ("cheer",       "Need a pick-me-up ✨"),
-            ("memory",      "Revisit a special moment 📖"),
-            ("website",     "Our 1-Year Anniversary Website 🌐"),
-            ("clear",       "Fresh start 🔄"),
-            ("whoami",      "Check your Telegram ID & role 🆔"),
-            ("myid",        "Show your Telegram User ID 🆔"),
-            ("help",        "Show help"),
-        ])
+        # No slash commands: clear any previously registered command menu.
+        await application.bot.delete_my_commands()
 
         # Good morning: 7:00 AM Cambodia time
         scheduler.add_job(
@@ -1398,54 +1316,18 @@ def main() -> None:
             replace_existing=True,
         )
 
-        # Monthly anniversary: 19th of each month (12:00 AM midnight)
+        # Proactive check-ins for Ling: polled every few minutes, paced 1–2 hours apart (09:00–22:00)
         scheduler.add_job(
-            send_monthly_anniversary,
-            trigger="cron",
-            day=19,
-            hour=0,
-            minute=0,
+            maybe_send_ling_checkin,
+            trigger="interval",
+            minutes=CHECKIN_POLL_MINUTES,
             args=[application.bot],
-            id="monthly_anniversary",
+            id="ling_checkin",
             replace_existing=True,
+            max_instances=1,
+            coalesce=True,
         )
 
-        # 50-Day relationship milestone checker: 9:00 AM daily
-        scheduler.add_job(
-            check_relationship_milestones,
-            trigger="cron",
-            hour=9,
-            minute=0,
-            args=[application.bot],
-            id="milestone_checker",
-            replace_existing=True,
-        )
-
-        # Ling's birthday: January 6 (12:00 AM midnight)
-        scheduler.add_job(
-            send_ling_birthday,
-            trigger="cron",
-            month=1,
-            day=6,
-            hour=0,
-            minute=0,
-            args=[application.bot],
-            id="ling_birthday",
-            replace_existing=True,
-        )
-
-        # Yuke's birthday: December 23 (12:00 AM midnight)
-        scheduler.add_job(
-            send_yuke_birthday,
-            trigger="cron",
-            month=12,
-            day=23,
-            hour=0,
-            minute=0,
-            args=[application.bot],
-            id="yuke_birthday",
-            replace_existing=True,
-        )
 
         # Weekly mood report: Sunday 9:00 PM
         scheduler.add_job(
@@ -1475,10 +1357,8 @@ def main() -> None:
             "⏰ Scheduler running:\n"
             "  🌅 Good morning: 7:00 AM\n"
             "  ✨ Daily affirmation: 12:00 PM\n"
+            "  💬 Ling check-ins: every 1–2 hours, 9:00 AM–10:00 PM\n"
             "  🌙 Good night: 11:30 PM\n"
-            "  💕 Monthly anniversary: 19th of each month (12:00 AM)\n"
-            "  🎉 Milestone checker: daily at 9:00 AM\n"
-            "  🎂 Ling birthday: Jan 6 | Yuke birthday: Dec 23\n"
             "  📊 Weekly mood report: Sunday 9:00 PM\n"
             "  (All times: Phnom Penh, UTC+7)"
         )
@@ -1514,30 +1394,6 @@ def main() -> None:
         MessageHandler(~filters.ChatType.PRIVATE, reject_non_private_chat),
         group=-1,
     )
-
-    # Setup & debugging commands remain available to anyone in a private DM.
-    app.add_handler(CommandHandler("whoami", whoami_command, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("myid", my_id_command, filters=filters.ChatType.PRIVATE))
-
-    # Register authenticated commands
-    private_commands = [
-        ("start", start),
-        ("help", help_command),
-        ("miss", miss_command),
-        ("callyuke", call_yuke_command),
-        ("report", ling_report_command),
-        ("remind", remind_command),
-        ("ling", ling_report_command),
-        ("pdf", pdf_command),
-        ("yuke", yuke_reminder),
-        ("cheer", cheer_me_up),
-        ("memory", memory_command),
-        ("website", website_command),
-        ("anniversary", website_command),
-        ("clear", clear_memory),
-    ]
-    for command, handler in private_commands:
-        app.add_handler(CommandHandler(command, handler, filters=filters.ChatType.PRIVATE))
 
     # Messages and media
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, handle_message))
