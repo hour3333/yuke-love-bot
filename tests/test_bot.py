@@ -2079,3 +2079,84 @@ def test_clear_prevents_old_history_from_report_and_ai_context():
         assert secret_text not in repr(mock_generate.call_args.args[0])
 
     asyncio.run(_test())
+
+
+def test_relay_to_blocked_ling_explains_and_saves_nothing(monkeypatch):
+    import asyncio
+    import bot
+    from telegram.error import Forbidden
+
+    monkeypatch.setattr(bot, "_ling_unreachable", {"since": None, "last_failed_at": 0.0, "notified_at": 0.0})
+    monkeypatch.setattr(bot, "generate_companion_response", AsyncMock(return_value="Yuke says hi 💕"))
+    monkeypatch.setattr(bot, "_schedule_memory_analysis", lambda *args, **kwargs: None)
+
+    async def _test():
+        update = _mock_update(config.OWNER_USER_ID)
+        context = MagicMock()
+        context.user_data = {}
+        context.bot.send_message = AsyncMock(side_effect=Forbidden("Forbidden: bot was blocked by the user"))
+        update.effective_message.text = "text her jo"
+        await bot.handle_message(update, context)
+        update.effective_message.text = "yes"
+        await bot.handle_message(update, context)
+        return update
+
+    before = len(database.db_get_recent_messages_with_dates(config.GIRLFRIEND_USER_ID, 50))
+    update = asyncio.run(_test())
+    replies = [c.args[0] for c in update.effective_message.reply_text.await_args_list]
+    assert replies[-1] == bot.LING_UNREACHABLE_MESSAGE
+    assert len(database.db_get_recent_messages_with_dates(config.GIRLFRIEND_USER_ID, 50)) == before
+    assert bot.ling_is_unreachable()
+
+
+def test_scheduled_message_to_blocked_ling_notifies_yuke_once_and_pauses_checkins(monkeypatch):
+    import asyncio
+    import bot
+    from telegram.error import Forbidden
+
+    monkeypatch.setattr(bot, "_ling_unreachable", {"since": None, "last_failed_at": 0.0, "notified_at": 0.0})
+    telegram_bot = MagicMock()
+
+    async def fake_send(chat_id, text, **kwargs):
+        if chat_id == config.GIRLFRIEND_USER_ID:
+            raise Forbidden("Forbidden: bot was blocked by the user")
+
+    telegram_bot.send_message = AsyncMock(side_effect=fake_send)
+    assert asyncio.run(bot._send_scheduled_to_ling(telegram_bot, "good morning!")) is False
+    assert asyncio.run(bot._send_scheduled_to_ling(telegram_bot, "noon hug")) is False
+    owner_notices = [c for c in telegram_bot.send_message.await_args_list if c.kwargs["chat_id"] == config.OWNER_USER_ID]
+    assert len(owner_notices) == 1
+
+    # While unreachable (and she hasn't written since), check-ins are skipped without an AI call.
+    now = _pp_ts(2026, 12, 10, 15)
+    bot_mod, generate, tb = _setup_checkin(monkeypatch, [{"role": "user", "text": "hi", "created_at": now - 5 * 3600}])
+    bot._ling_unreachable["since"] = now - 3600
+    bot._ling_unreachable["last_failed_at"] = now - 3600
+    assert asyncio.run(bot.maybe_send_ling_checkin(tb, now=now)) is False
+    generate.assert_not_awaited()
+
+    # Once she messages the bot again, check-ins resume.
+    bot._checkin_state["next_at"] = None
+    msgs = [{"role": "user", "text": "i'm back", "created_at": now - 2 * 3600 + 1800}]
+    monkeypatch.setattr(bot, "db_get_recent_messages_with_dates", lambda uid, limit=20: msgs)
+    bot._ling_unreachable["since"] = now - 2 * 3600
+    assert asyncio.run(bot.maybe_send_ling_checkin(tb, now=now)) is True
+    assert not bot.ling_is_unreachable()
+
+
+def test_scheduled_generation_skipped_while_ling_unreachable_then_retried(monkeypatch):
+    import asyncio
+    import bot
+
+    now = time.time()
+    monkeypatch.setattr(bot, "_ling_unreachable", {"since": now - 60, "last_failed_at": now - 60, "notified_at": now})
+    generate = AsyncMock(return_value="good morning ☀️")
+    monkeypatch.setattr(bot, "generate_companion_response", generate)
+    out = asyncio.run(bot._generate_scheduled_message(MagicMock(), "good morning", chat_id=config.GIRLFRIEND_USER_ID))
+    assert out is None
+    generate.assert_not_awaited()
+
+    # After the retry window it tries again.
+    bot._ling_unreachable["last_failed_at"] = now - bot.LING_UNREACHABLE_NOTICE_SECONDS - 1
+    out = asyncio.run(bot._generate_scheduled_message(MagicMock(), "good morning", chat_id=config.GIRLFRIEND_USER_ID))
+    assert out == "good morning ☀️"

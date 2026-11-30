@@ -20,7 +20,7 @@ from functools import wraps
 from html import escape
 
 from telegram import Update, Bot
-from telegram.error import Conflict
+from telegram.error import Conflict, Forbidden
 from telegram.ext import (
     ApplicationBuilder,
     MessageHandler,
@@ -226,6 +226,65 @@ async def send_text_in_chunks(bot: Bot, chat_id: int, text: str) -> None:
         await bot.send_message(chat_id=chat_id, text=chunk)
 
 
+# Telegram answers 403 Forbidden when Ling has blocked the bot, deleted the chat,
+# or never pressed Start. Only she can fix that, so remember it, tell Yuke clearly
+# (at most every few hours), and skip check-ins until she talks to the bot again.
+LING_UNREACHABLE_MESSAGE = (
+    "I can't message Ling right now 😕 Telegram says she has blocked me, deleted our chat, "
+    "or hasn't started me yet. Ask her to open the bot and tap Start (or Unblock), then try again."
+)
+LING_UNREACHABLE_NOTICE_SECONDS = 6 * 3600
+_ling_unreachable: dict = {"since": None, "last_failed_at": 0.0, "notified_at": 0.0}
+
+
+def _mark_ling_unreachable(exc: Exception) -> None:
+    now = time.time()
+    if _ling_unreachable["since"] is None:
+        _ling_unreachable["since"] = now
+    _ling_unreachable["last_failed_at"] = now
+    # Telegram's description (e.g. "bot was blocked by the user") holds no chat content.
+    logger.warning("ling_unreachable telegram_error=%s", str(exc)[:200])
+
+
+def _mark_ling_reachable() -> None:
+    _ling_unreachable["since"] = None
+
+
+def ling_is_unreachable() -> bool:
+    return _ling_unreachable["since"] is not None
+
+
+def _skip_scheduled_for_unreachable_ling(now: float | None = None) -> bool:
+    """While Telegram refuses delivery, skip scheduled messages (no AI call, nothing saved);
+    try again once the retry window has passed."""
+    now = time.time() if now is None else now
+    return ling_is_unreachable() and now - _ling_unreachable.get("last_failed_at", 0.0) < LING_UNREACHABLE_NOTICE_SECONDS
+
+
+async def _send_scheduled_to_ling(bot: Bot, text: str) -> bool:
+    """Send a scheduled message to Ling; on 403 mark her unreachable and tell Yuke. True if sent."""
+    try:
+        await send_text_in_chunks(bot, GIRLFRIEND_USER_ID, text)
+    except Forbidden as exc:
+        _mark_ling_unreachable(exc)
+        await _notify_owner_ling_unreachable(bot)
+        return False
+    _mark_ling_reachable()
+    return True
+
+
+async def _notify_owner_ling_unreachable(bot: Bot) -> None:
+    """Tell Yuke why scheduled messages are not reaching Ling, at most every few hours."""
+    now = time.time()
+    if now - _ling_unreachable["notified_at"] < LING_UNREACHABLE_NOTICE_SECONDS:
+        return
+    _ling_unreachable["notified_at"] = now
+    try:
+        await bot.send_message(chat_id=OWNER_USER_ID, text=LING_UNREACHABLE_MESSAGE)
+    except Exception as exc:
+        logger.warning("ling_unreachable_notice_failed exception_type=%s", type(exc).__name__)
+
+
 @asynccontextmanager
 async def keep_chat_action(chat, action: str = "typing"):
     """Show a chat action (e.g. "typing…") and keep it visible until the block finishes."""
@@ -278,6 +337,9 @@ async def _generate_scheduled_message(bot: Bot, description: str, **kwargs) -> s
     after the final failed attempt this returns None and privately tells the
     owner the message was skipped.
     """
+    if kwargs.get("chat_id") == GIRLFRIEND_USER_ID and _skip_scheduled_for_unreachable_ling():
+        logger.info("scheduled_message_skipped description=%s reason=ling_unreachable", description)
+        return None
     for attempt in range(1, SCHEDULED_GENERATION_ATTEMPTS + 1):
         try:
             return await generate_companion_response(raise_on_failure=True, **kwargs)
@@ -332,7 +394,8 @@ async def send_good_morning(bot: Bot) -> None:
         )
         if msg is None or not await _ling_clear_cutoff_matches(clear_cutoff):
             return
-        await send_text_in_chunks(bot, GIRLFRIEND_USER_ID, msg)
+        if not await _send_scheduled_to_ling(bot, msg):
+            return
         logger.info("Good morning companion message sent! 🌅")
     except Exception as e:
         logger.error("scheduled_message_failed operation=good_morning exception_type=%s", type(e).__name__)
@@ -362,7 +425,8 @@ async def send_good_night(bot: Bot) -> None:
         )
         if msg is None or not await _ling_clear_cutoff_matches(clear_cutoff):
             return
-        await send_text_in_chunks(bot, GIRLFRIEND_USER_ID, msg)
+        if not await _send_scheduled_to_ling(bot, msg):
+            return
         logger.info("Good night companion message sent! 🌙")
     except Exception as e:
         logger.error("scheduled_message_failed operation=good_night exception_type=%s", type(e).__name__)
@@ -397,7 +461,8 @@ async def send_daily_affirmation(bot: Bot) -> None:
         )
         if msg is None or not await _ling_clear_cutoff_matches(clear_cutoff):
             return
-        await send_text_in_chunks(bot, GIRLFRIEND_USER_ID, msg)
+        if not await _send_scheduled_to_ling(bot, msg):
+            return
         logger.info("Daily affirmation sent to Ling ✨")
     except Exception as e:
         logger.error("scheduled_message_failed operation=daily_affirmation exception_type=%s", type(e).__name__)
@@ -442,6 +507,14 @@ async def maybe_send_ling_checkin(bot: Bot, now: float | None = None) -> bool:
         last_user_at = max((float(m["created_at"]) for m in recent if m.get("role") == "user"), default=0.0)
         last_any_at = max((float(m["created_at"]) for m in recent), default=0.0)
 
+        # Telegram refused earlier (blocked / never started): don't spend AI calls
+        # on check-ins until she talks to the bot again.
+        if ling_is_unreachable():
+            if last_user_at > (_ling_unreachable["since"] or 0.0):
+                _mark_ling_reachable()
+            elif _skip_scheduled_for_unreachable_ling(now):
+                return False
+
         # She is actively chatting: no need to poke her, push the next check-in out.
         if now - last_user_at < CHECKIN_RECENT_ACTIVITY_MINUTES * 60:
             _checkin_state["next_at"] = now + _random_checkin_gap_seconds()
@@ -472,7 +545,8 @@ async def maybe_send_ling_checkin(bot: Bot, now: float | None = None) -> bool:
         _checkin_state["next_at"] = now + _random_checkin_gap_seconds()
         if msg is None or not await _ling_clear_cutoff_matches(clear_cutoff):
             return False
-        await send_text_in_chunks(bot, GIRLFRIEND_USER_ID, msg)
+        if not await _send_scheduled_to_ling(bot, msg):
+            return False
         _checkin_state["sent_at"].append(now)
         logger.info("scheduled_message_sent operation=ling_checkin")
         return True
@@ -634,6 +708,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 # never take the owner's lock, so this ordering cannot deadlock.)
                 async with user_update_lock(GIRLFRIEND_USER_ID):
                     ling_history = await get_chat_history_async(GIRLFRIEND_USER_ID)
+                    # Deliver first: only a message Ling actually received goes into her history.
+                    await send_text_in_chunks(context.bot, GIRLFRIEND_USER_ID, ling_msg)
+                    _mark_ling_reachable()
                     await asyncio.to_thread(
                         db_save_message,
                         GIRLFRIEND_USER_ID,
@@ -645,9 +722,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                         invalidate_chat_history(GIRLFRIEND_USER_ID)
                         raise RequestClearedError("Ling history was cleared during relay persistence")
                     ling_history.append({"role": "model", "text": ling_msg})
-                    await send_text_in_chunks(context.bot, GIRLFRIEND_USER_ID, ling_msg)
                 await update.effective_message.reply_text("sent! 😄 let's see what she says lmao")
                 logger.info("message_relayed direction=owner_to_partner")
+            except Forbidden as e:
+                _mark_ling_unreachable(e)
+                await update.effective_message.reply_text(LING_UNREACHABLE_MESSAGE)
             except Exception as e:
                 logger.error("message_relay_failed direction=owner_to_partner exception_type=%s", type(e).__name__)
                 await update.effective_message.reply_text("oops something went wrong, try again bro 😅")
