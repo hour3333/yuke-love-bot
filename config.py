@@ -191,11 +191,14 @@ PDF_PATTERNS = [
     r"(?:make|send)\s+(?:me\s+)?(?:a\s+)?pdf\s+(?:of|about|for)\s+(.+)",
 ]
 
+# Only match when the message is itself the question ("how's ling", "is she okay?",
+# "update on her"), so sentences like "idk how she does it" are chatted with normally.
 HOW_IS_LING_PATTERNS = [
-    r"(?:how|how's|how is)\s+(?:ling|lingling|she|my gf)",
-    r"(?:is|how)\s+(?:ling|lingling|she)\s+(?:doing|feeling|okay|ok|fine)",
-    r"(?:what|did)\s+(?:did\s+)?(?:ling|lingling)\s+(?:say|text|do)",
-    r"(?:report|update)\s+(?:on\s+)?(?:ling|lingling|her)",
+    r"^(?:yo |hey |bro )?how(?:'s| is| was)?\s+(?:ling|lingling|my gf|my girlfriend)\b",
+    r"^(?:yo |hey |bro )?how(?:'s| is| was)?\s+she\s+(?:doing|feeling|today)\b",
+    r"^(?:is|was)\s+(?:ling|lingling|she)\s+(?:doing\s+|feeling\s+)?(?:okay|ok|fine|alright|good)\b",
+    r"^(?:what|did)\s+(?:did\s+)?(?:ling|lingling|she)\s+(?:say|text|do)\b",
+    r"^(?:give me |any |an? )*(?:report|update)\s+(?:on\s+)?(?:ling|lingling|her)\b",
 ]
 
 # Relays only trigger when the message STARTS with the request ("tell ling ...",
