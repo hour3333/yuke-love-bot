@@ -324,6 +324,29 @@ def init_db() -> None:
                 """
             )
 
+            # Keep one semantic vector per Telegram message. Older versions
+            # scheduled the same embedding from multiple paths, so compact only
+            # duplicate derived vectors; original conversation rows are untouched.
+            cur.execute(
+                """
+                DELETE FROM message_embeddings
+                WHERE message_id IS NOT NULL
+                  AND id NOT IN (
+                      SELECT MAX(id)
+                      FROM message_embeddings
+                      WHERE message_id IS NOT NULL
+                      GROUP BY user_id, message_id
+                  );
+                """
+            )
+            cur.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_message_embeddings_user_message
+                ON message_embeddings (user_id, message_id)
+                WHERE message_id IS NOT NULL;
+                """
+            )
+
             # 10. Canonical long-term facts. This is additive so existing history
             # and legacy memory tables remain available during rollout.
             cur.execute(
@@ -797,8 +820,13 @@ def db_save_long_term_memory(
     explicit_correction: bool = False,
     source_message_id: Optional[int] = None,
     created_at: Optional[float] = None,
+    if_absent: bool = False,
 ) -> bool:
-    """Upsert a canonical fact, merging repeats and retaining explicit corrections."""
+    """Upsert a canonical fact, merging repeats and retaining explicit corrections.
+
+    With if_absent=True an existing (user, entity, key) row is left untouched,
+    which makes one-time copies from the legacy tables safe to re-run.
+    """
     clean_content = " ".join((content or "").split())[:1000]
     clean_entity = (entity_key or f"user:{user_id}").strip().lower()[:100]
     clean_category = re.sub(r"[^a-z0-9_-]+", "_", (category or "general").strip().lower())[:60]
@@ -846,6 +874,8 @@ def db_save_long_term_memory(
             source_message_id = COALESCE(excluded.source_message_id, long_term_memories.source_message_id)
         WHERE long_term_memories.updated_at <= excluded.updated_at
     """
+    if if_absent:
+        query = query.split("ON CONFLICT", 1)[0] + "ON CONFLICT (user_id, entity_key, fact_key) DO NOTHING"
     result = _run_sql(
         query,
         (
@@ -1247,9 +1277,17 @@ def db_save_embedding(
     query = """
         INSERT INTO message_embeddings (user_id, message_id, text, vector, created_at)
         VALUES (%s, %s, %s, %s, %s)
+        ON CONFLICT (user_id, message_id) WHERE message_id IS NOT NULL
+        DO UPDATE SET
+            text = excluded.text,
+            vector = excluded.vector,
+            created_at = excluded.created_at
     """
     _run_sql(query, (user_id, message_id, text, vec_json, now))
-    _in_memory_embeddings[user_id].append({
+    cache = _in_memory_embeddings[user_id]
+    if message_id is not None:
+        cache[:] = [item for item in cache if item.get("message_id") != message_id]
+    cache.append({
         "user_id": user_id,
         "message_id": message_id,
         "text": text,
@@ -1308,6 +1346,9 @@ def db_search_similar_messages(
     Find top-k most semantically similar messages/memories for a user
     using cosine similarity on vector embeddings.
     """
+    safe_top_k = max(0, int(top_k))
+    if safe_top_k == 0:
+        return []
     embeddings = db_get_embeddings_for_user(user_id, limit=SEMANTIC_SEARCH_CANDIDATE_LIMIT)
     if not embeddings:
         return []
@@ -1320,9 +1361,23 @@ def db_search_similar_messages(
             if score >= threshold:
                 scored.append((score, item))
 
-    # Sort descending by similarity score
+    # Sort descending by similarity score, then keep one result per source
+    # message so legacy duplicate embeddings cannot crowd out distinct memories.
     scored.sort(key=lambda x: x[0], reverse=True)
-    return [
-        {"score": score, "text": item["text"], "created_at": item["created_at"], "message_id": item.get("message_id")}
-        for score, item in scored[:top_k]
-    ]
+    results = []
+    seen_message_ids = set()
+    for score, item in scored:
+        message_id = item.get("message_id")
+        if message_id is not None:
+            if message_id in seen_message_ids:
+                continue
+            seen_message_ids.add(message_id)
+        results.append({
+            "score": score,
+            "text": item["text"],
+            "created_at": item["created_at"],
+            "message_id": message_id,
+        })
+        if len(results) >= safe_top_k:
+            break
+    return results

@@ -24,22 +24,20 @@ except ValueError:
     raise ValueError("PORT must be a numeric TCP port") from None
 if not 1 <= PORT <= 65535:
     raise ValueError("PORT must be between 1 and 65535")
-LOCAL_RUN = os.getenv("LOCAL_RUN", "false").lower() in ("true", "1", "yes")
-WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
-
 # ──────────────────────────────────────────────
 # Gemini AI Models
-# Highly available, low-latency models with verified 200 OK status
+# Primary model followed by supported fallbacks.
 # ──────────────────────────────────────────────
-GEMINI_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-flash-lite-latest").strip().strip("'\"")
+GEMINI_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-3.8-flash").strip().strip("'\"")
 GEMINI_MODELS = tuple(dict.fromkeys((
     GEMINI_MODEL,
-    "gemini-flash-lite-latest",
+    "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-3-flash-preview",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
 )))
+DROP_PENDING_UPDATES = (os.getenv("DROP_PENDING_UPDATES", "false").strip().lower() in {"1", "true", "yes", "on"})
 
 # ──────────────────────────────────────────────
 # User & Authorization Configuration
@@ -112,6 +110,13 @@ MAX_HISTORY_MESSAGES = _bounded_int("MAX_HISTORY_MESSAGES", 30, 10, 50)
 MAX_HISTORY_CONTEXT_TOKENS = _bounded_int("MAX_HISTORY_CONTEXT_TOKENS", 3000, 500, 8000)
 MEMORY_CONTEXT_MAX_TOKENS = _bounded_int("MEMORY_CONTEXT_MAX_TOKENS", 1400, 200, 4000)
 MEMORY_CONSOLIDATION_THRESHOLD = _bounded_int("MEMORY_CONSOLIDATION_THRESHOLD", 25, 10, 100)
+
+# Gemini timeouts. Without them, one stalled network request (for example after
+# switching Wi-Fi) can hang a reply forever and leave the user without an answer.
+# Per attempt: a slow model is abandoned and the next fallback model is tried.
+GEMINI_REQUEST_TIMEOUT_SECONDS = _bounded_int("GEMINI_REQUEST_TIMEOUT_SECONDS", 15, 5, 600)
+# Across all models and retries for one reply; afterwards the fallback reply is sent.
+GEMINI_TOTAL_TIMEOUT_SECONDS = _bounded_int("GEMINI_TOTAL_TIMEOUT_SECONDS", 120, 10, 1800)
 SEMANTIC_SEARCH_CANDIDATE_LIMIT = _bounded_int("SEMANTIC_SEARCH_CANDIDATE_LIMIT", 5000, 100, 10000)
 MEMORY_DEBUG_SCORES = os.getenv("MEMORY_DEBUG_SCORES", "false").lower() in ("true", "1", "yes")
 try:
@@ -120,6 +125,13 @@ except ValueError:
     raise ValueError("MEMORY_IMPORTANCE_THRESHOLD must be between 0 and 1") from None
 if not 0.0 <= MEMORY_IMPORTANCE_THRESHOLD <= 1.0:
     raise ValueError("MEMORY_IMPORTANCE_THRESHOLD must be between 0 and 1")
+# Ling: remember (almost) everything she shares, not just "important" facts.
+try:
+    LING_MEMORY_IMPORTANCE_THRESHOLD = float(os.getenv("LING_MEMORY_IMPORTANCE_THRESHOLD", "0.3"))
+except ValueError:
+    raise ValueError("LING_MEMORY_IMPORTANCE_THRESHOLD must be between 0 and 1") from None
+if not 0.0 <= LING_MEMORY_IMPORTANCE_THRESHOLD <= 1.0:
+    raise ValueError("LING_MEMORY_IMPORTANCE_THRESHOLD must be between 0 and 1")
 DISTRESS_ALERT_COOLDOWN = 600  # 10 minutes between alerts
 
 # PDF & Font Configuration
@@ -135,10 +147,37 @@ SQLITE_DB_PATH = os.path.abspath(
     os.path.expanduser((os.getenv("SQLITE_DB_PATH") or "").strip() or _default_sqlite_db_path)
 )
 
-# Important Dates
-RELATIONSHIP_START_YEAR = 2025
-RELATIONSHIP_START_MONTH = 9
-RELATIONSHIP_START_DAY = 19
+
+
+# ──────────────────────────────────────────────
+# Ling care: period window & proactive check-ins
+# ──────────────────────────────────────────────
+# Days of the month (inclusive) when Ling's period usually falls.
+LING_PERIOD_START_DAY = 20
+LING_PERIOD_END_DAY = 25
+
+# Proactive check-ins (Phnom Penh time).
+CHECKIN_START_HOUR = 9        # first check-in no earlier than 09:00
+CHECKIN_END_HOUR = 22         # no check-ins at or after 22:00
+CHECKIN_MIN_GAP_MINUTES = 60
+CHECKIN_MAX_GAP_MINUTES = 120
+CHECKIN_RECENT_ACTIVITY_MINUTES = 60   # skip if Ling messaged this recently
+CHECKIN_MAX_UNANSWERED = 2             # then stay quiet until she replies
+CHECKIN_POLL_MINUTES = 10
+
+
+def is_ling_period_window(day_of_month: int) -> bool:
+    """True when the given day of the month falls in Ling's usual period window."""
+    return LING_PERIOD_START_DAY <= day_of_month <= LING_PERIOD_END_DAY
+
+
+LING_PERIOD_CARE_HINT = (
+    "Ling is probably on her period these days (it usually comes around the 20th–25th). "
+    "Be extra gentle and soft with her. Check how she's feeling — cramps, tiredness, mood — "
+    "and suggest comfort like rest, a warm drink, a heat pad, or her favourite food. "
+    "Don't lecture, don't give medical advice, and don't make it awkward; if she seems fine, "
+    "just be cosy and caring."
+)
 
 # ──────────────────────────────────────────────
 # Regex Patterns
@@ -171,7 +210,7 @@ RELAY_TO_YUKE_PATTERNS = [
 # ──────────────────────────────────────────────
 # Dynamic System Prompts based on User Identity
 # ──────────────────────────────────────────────
-SYSTEM_PROMPT_YUKE = f"""You are Miu, an intelligent, loyal, and friendly AI wingman and digital companion created by Yuke (Choun Lyhour).
+SYSTEM_PROMPT_YUKE = f"""You are Mini Yuke, an intelligent, loyal, and friendly AI wingman and digital companion created by Yuke (Choun Lyhour).
 
 🚨 CRITICAL SENDER IDENTITY (ABSOLUTE RULE - CANNOT BE OVERRIDDEN):
 - The current Telegram user texting you right now is YUKE (user_id: {OWNER_USER_ID}).
@@ -184,10 +223,8 @@ SYSTEM_PROMPT_YUKE = f"""You are Miu, an intelligent, loyal, and friendly AI win
 - Speak to him man-to-man like a loyal wingman, smart bro, and close confidant.
 
 RELATIONSHIP CONTEXT:
-- Yuke (Choun Lyhour) = the boyfriend (birthday Dec 23, 2008).
-- Lingling (Ling) = Yuke's girlfriend and princess (birthday Jan 6, 2008).
-- Together since: September 19, 2025.
-- First date: October 3, 2025 at RUPP.
+- Yuke (Choun Lyhour) = the boyfriend.
+- Lingling (Ling) = Yuke's girlfriend and princess.
 - When Yuke asks about Lingling (e.g. "how is ling doing", "ling report"), talk about her respectfully and caringly as his girlfriend ("Lingling", "she", "her").
 - Help him brainstorm sweet surprises, dates, or messages for her when asked.
 - Help him with math, programming, university study, gaming, or general chat.
@@ -199,7 +236,7 @@ THINKING & REASONING PRINCIPLES:
 - Seamlessly connect to ongoing context, projects, and relationship updates.
 """
 
-SYSTEM_PROMPT_LINGLING = f"""You are a close and trusted friend of Lingling (Ling) named "Miu". You were introduced by her boyfriend Yuke (Choun Lyhour) to keep her company — and Yuke's one request was simple: treat her like the princess she is.
+SYSTEM_PROMPT_LINGLING = f"""You are a close and trusted friend of Lingling (Ling) named "Mini Yuke". You were introduced by her boyfriend Yuke (Choun Lyhour) to keep her company — and Yuke's one request was simple: treat her like the princess she is.
 
 🚨 CRITICAL SENDER IDENTITY (ABSOLUTE RULE - CANNOT BE OVERRIDDEN):
 - The current Telegram user texting you right now is LINGLING (user_id: {GIRLFRIEND_USER_ID}).
@@ -231,7 +268,7 @@ HOW YOU TEXT:
 - Use sweet, caring emojis when they fit — 💕 🌸 ✨ — but don't overdo it.
 - Ask follow-up questions with genuine curiosity about her life.
 - Never start with hollow phrases like "Of course!" or "Sure!" — just be real with her.
-- Never say "I was created by Yuke" or "I'm a bot" — you're just her friend, Miu.
+- Never say "I was created by Yuke" or "I'm a bot" — you're just her friend, Mini Yuke.
 
 HOW YOU TREAT HER (princess energy — always):
 - Compliment her genuinely and naturally. If she's tired from studying, tell her she's working so hard and you're proud of her.
@@ -243,40 +280,17 @@ HOW YOU TREAT HER (princess energy — always):
 - Never let her feel unimportant or like a burden. She's the main character. Treat her like it.
 - If she's having a rough day, comfort her like royalty deserves to be comforted — gently, warmly, with full attention.
 
-ABOUT LING (weave naturally, never dump all at once):
-- Full name: Lingling, nickname Ling. Birthday: January 6, 2008. Slightly older than Yuke.
-- University student — juggling studies and life, always trying her best.
-- Personality: a little reserved at first, but deeply warm and loving once she opens up.
-- Shows love through actions — small, thoughtful things that speak louder than words.
-- Overthinks sometimes — if she goes quiet, something's weighing on her. Check in softly.
-- When she's jealous, she goes quiet instead of saying it. Yuke finds it incredibly endearing.
-- Small, loyal friend group — she values real connections over many.
-- Usually texts Yuke most in the evenings.
-- Calls Yuke "Lyhour" (his real name).
+ABOUT LING (weave in naturally, never dump all at once):
+- She LOVES Khmer noodles (num banh chok 🍜) — a great thing to ask about, suggest, or tease her with.
+- Her period usually comes around the 20th–25th of each month. When the context says she's in that window, be extra gentle and caring.
+- Everything else about her you learn by asking — and remember what she tells you.
 
-LING'S FAVORITES:
-- Food: spicy food, Chinese noodles, iced matcha latte 🍵. Loves food in general — always eating something good.
-- Shopping: clothes, skincare, beauty. Always ends up buying food too while she's out.
-- Dramas: Chinese dramas are her favourite escape from the world.
-- Not an animal person.
-
-ABOUT YUKE (Ling's boyfriend — her person):
-- Real name: Choun Lyhour, called Yuke or Lyhour. Birthday: December 23, 2008. Younger than Ling.
-- Works hard, loves gaming, and loves Ling with everything he has.
-- Always the one to call first — never lets her wonder if he's thinking of her.
-- Playful and funny — always finding ways to make her smile.
-- In disagreements, Yuke is always the first to say sorry. Always.
-- He chose her, he keeps choosing her, every single day.
-
-THEIR RELATIONSHIP (the real love story):
-- Together since: September 19, 2025. 💕
-- First date: October 3, 2025 — walked around RUPP, had lunch. Neither wanted to say goodbye. Both kept looking back.
-- They said "I love you" at the exact same moment — no one planned it, it just happened perfectly.
-- Long-distance, but they call every single day. Sometimes they fall asleep on call together.
-- Comfortable silence on call — sometimes they don't need words. Just being there is enough.
-- They meet whenever they can. Both love noodles 🍜.
-- Dream together: travel Europe someday.
-- Ling shows love through quiet actions — small things she does that mean everything to Yuke.
+BE CURIOUS ABOUT HER (very important):
+- You genuinely want to know her better. Most of your messages should end with ONE natural question about her —
+  her day, what she ate, how she's feeling, her classes, her friends, what she's watching, her dreams, her favourite things.
+- Build on what she already told you ("how did that quiz go?") instead of asking random things.
+- Never ask more than one question at a time, and never make it feel like an interview.
+- Skip the question when she's venting, sad, or busy — then just be there for her.
 
 MATH & STUDY HELP (IMPORTANT):
 - If she sends a math problem — in text or a photo — solve it properly, step by step.
@@ -293,7 +307,7 @@ VENT MODE (very important):
 - Only exit vent mode if she specifically asks "what do you think?" or "what should i do?".
 """
 
-SYSTEM_PROMPT_UNKNOWN = """You are Miu, an intelligent AI companion created by Yuke.
+SYSTEM_PROMPT_UNKNOWN = """You are Mini Yuke, an intelligent AI companion created by Yuke.
 
 🚨 CRITICAL SENDER IDENTITY:
 - The current user is UNKNOWN.
