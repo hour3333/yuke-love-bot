@@ -160,6 +160,20 @@ The service reads `.env` through `start.sh`, retries after failures, and writes 
 
 ---
 
+## 🖥️ Deployment (this Mac, launchd)
+
+The live bot runs as the launchd service `com.yuke.lovebot` from `~/projects/yuke-love-bot`, which is a git checkout of this repo with its own `.env`, `venv/`, `data/` (the live database) and `logs/`. Never edit code there. Commit here, then run:
+
+```bash
+scripts/deploy_local.sh
+```
+
+It checks out this repo's committed `HEAD` in the live folder, runs the tests with the live venv, and restarts the service. If the tests fail it restores the previous version and leaves the running bot alone. `.env`, `venv/`, `data/` and `logs/` are never touched.
+
+Only run one copy of the bot per Telegram token: if the Render service below is also running, both poll Telegram (conflicts) and both send the scheduled messages.
+
+---
+
 ## 🚀 Deployment (Render Free Web Service)
 
 This repository includes a health check web server on `PORT` (`/` and `/healthz`) and a readiness endpoint at `/readyz` that reports whether Telegram polling is running without a recent conflict. Render's free web services sleep after 15 minutes without inbound traffic; Telegram polling does not count as inbound traffic. The bot can pause until an HTTP request wakes the service. Free services also have an ephemeral filesystem, so SQLite data can be lost on spin-down, restart, or redeploy. Use PostgreSQL through `DATABASE_URL` if chat history must survive those events.
