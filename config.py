@@ -198,14 +198,16 @@ HOW_IS_LING_PATTERNS = [
     r"(?:report|update)\s+(?:on\s+)?(?:ling|lingling|her)",
 ]
 
+# Relays only trigger when the message STARTS with the request ("tell ling ...",
+# "can you text her ..."), so ordinary sentences like "did you text her yet" are
+# chatted with normally. Both directions still ask for a yes before sending.
+_RELAY_PREFIX = r"(?s)^\s*(?:can u |can you |could you |pls |please |plz )?"
 RELAY_TO_LING_PATTERNS = [
-    r"(?:can u |can you |pls |please )?(?:text|send|msg|message|tell)\s+(?:her|ling|lingling|ling ling)\s+[\"']?(.+)[\"']?",
-    r"(?:text|send|msg|message|tell)\s+(?:her|ling|lingling|ling ling)[,:]?\s+[\"']?(.+)[\"']?",
+    _RELAY_PREFIX + r"(?:text|send|msg|message|tell)\s+(?:her|ling|lingling|ling ling)\s*[,:]?\s+[\"']?(.+?)[\"']?\s*$",
 ]
 
 RELAY_TO_YUKE_PATTERNS = [
-    r"(?:can u |can you |pls |please )?(?:text|send|msg|message|tell)\s+(?:him|yuke|lyhour)\s+[\"']?(.+)[\"']?",
-    r"(?:text|send|msg|message|tell)\s+(?:him|yuke|lyhour)[,:]?\s+[\"']?(.+)[\"']?",
+    _RELAY_PREFIX + r"(?:text|send|msg|message|tell)\s+(?:him|yuke|lyhour)\s*[,:]?\s+[\"']?(.+?)[\"']?\s*$",
 ]
 
 # ──────────────────────────────────────────────

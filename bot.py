@@ -963,6 +963,10 @@ async def ling_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 # ──────────────────────────────────────────────
 _pending_bg: dict = {}
 
+# Replies that confirm or cancel a pending relay (exact match, lowercased).
+RELAY_YES_WORDS = frozenset({"yes", "yep", "yeah", "yea", "ya", "do it", "send", "send it", "ok", "okay"})
+RELAY_NO_WORDS = frozenset({"no", "nah", "nope", "cancel", "don't", "dont", "nvm"})
+
 
 async def _flush_background_analysis(user_id: int, chat_id: int, role: str, bot) -> None:
     """Wait briefly for rapid follow-up messages, then analyse them as a single batch."""
@@ -1031,8 +1035,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
 
         # Owner confirming relay
-        if msg_lower in ("yes", "yep", "yeah", "do it", "send", "send it", "yea", "ok", "okay") \
-                and context.user_data.get("pending_relay"):
+        if msg_lower in RELAY_YES_WORDS and context.user_data.get("pending_relay"):
             relay_content = context.user_data.pop("pending_relay")
             try:
                 ling_clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
@@ -1079,11 +1082,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
 
         # Owner cancelling relay
-        if msg_lower in ("no", "nah", "nope", "cancel", "don't", "dont") \
-                and context.user_data.get("pending_relay"):
+        if msg_lower in RELAY_NO_WORDS and context.user_data.get("pending_relay"):
             context.user_data.pop("pending_relay", None)
             await update.effective_message.reply_text("ok no worries, cancelled 👍")
             return
+
+        # Anything else means he moved on: a stale relay must not be sent by a later "ok".
+        context.user_data.pop("pending_relay", None)
 
         # ── Natural Language Memory & Conversation Query about Lingling (No Slash Commands) ──
         if is_query_about_ling(user_message):
@@ -1125,8 +1130,27 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await reply_text_in_chunks(update.effective_message, f"📊 {report}")
             return
 
-    # ── RELAY FEATURE: Lingling → Yuke ──
+    # ── RELAY FEATURE: Lingling → Yuke (always confirmed first) ──
     if role in ("lingling", "girlfriend"):
+        pending_to_yuke = context.user_data.pop("pending_relay_to_yuke", None)
+        if pending_to_yuke and msg_lower in RELAY_YES_WORDS:
+            await update.effective_message.chat.send_action("typing")
+            try:
+                await context.bot.send_message(
+                    chat_id=OWNER_USER_ID,
+                    text=f"💌 Ling says: \"{pending_to_yuke}\"",
+                )
+                await update.effective_message.reply_text("sent to Yuke 💕 he'll see it soon!")
+                logger.info("message_relayed direction=partner_to_owner")
+            except Exception as e:
+                logger.error("message_relay_failed direction=partner_to_owner exception_type=%s", type(e).__name__)
+                await update.effective_message.reply_text("omg something went wrong, try again 😅")
+            return
+        if pending_to_yuke and msg_lower in RELAY_NO_WORDS:
+            await update.effective_message.reply_text("okay, I won't send it 👍")
+            return
+        # Any other reply means she moved on; the pending relay was already dropped.
+
         relay_content = None
         for pattern in RELAY_TO_YUKE_PATTERNS:
             match = re.search(pattern, user_message, re.IGNORECASE)
@@ -1135,17 +1159,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 break
 
         if relay_content:
-            await update.effective_message.chat.send_action("typing")
-            try:
-                await context.bot.send_message(
-                    chat_id=OWNER_USER_ID,
-                    text=f"💌 Ling says: \"{relay_content}\"",
-                )
-                await update.effective_message.reply_text("sent to Yuke 💕 he'll see it soon!")
-                logger.info("message_relayed direction=partner_to_owner")
-            except Exception as e:
-                logger.error("message_relay_failed direction=partner_to_owner exception_type=%s", type(e).__name__)
-                await update.effective_message.reply_text("omg something went wrong, try again 😅")
+            context.user_data["pending_relay_to_yuke"] = relay_content
+            await update.effective_message.reply_text(
+                f"want me to send this to Yuke? 💌\n\n➤ \"{relay_content}\"\n\nreply yes to send it"
+            )
             return
 
     # ── PDF REQUEST IN CHAT ──

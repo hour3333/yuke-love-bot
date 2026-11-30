@@ -1044,7 +1044,13 @@ def test_relay_parsing_preserves_original_capitalization():
         ling_update = _mock_update(config.GIRLFRIEND_USER_ID)
         ling_update.effective_message.text = f'Tell Yuke "{relay_text}"'
         ling_context = MagicMock()
+        ling_context.user_data = {}
         ling_context.bot.send_message = AsyncMock()
+        await bot.handle_message(ling_update, ling_context)
+        assert ling_context.user_data["pending_relay_to_yuke"] == relay_text
+        ling_context.bot.send_message.assert_not_awaited()  # asks first
+
+        ling_update.effective_message.text = "yes"
         await bot.handle_message(ling_update, ling_context)
         assert relay_text in ling_context.bot.send_message.await_args.kwargs["text"]
 
@@ -2096,3 +2102,76 @@ def test_failing_model_is_benched_longer_each_time_and_reset_on_success():
     assert capped <= ai_service.MODEL_MAX_COOLDOWN_SECONDS + 1
     ai_service._model_failure_streak.pop(model, None)
     ai_service._model_unhealthy_until.pop(model, None)
+
+
+@pytest.mark.parametrize("text", [
+    "did you message him yet",
+    "i will tell him about my exam tomorrow",
+    "my friend said dont text him back lol",
+])
+def test_ling_relay_does_not_trigger_on_ordinary_sentences(text):
+    assert not any(re.search(p, text, re.IGNORECASE) for p in config.RELAY_TO_YUKE_PATTERNS)
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("tell him i miss him", "i miss him"),
+    ("can you text yuke: call me later", "call me later"),
+    ('pls message lyhour "good luck today"', "good luck today"),
+])
+def test_ling_relay_still_matches_real_requests(text, expected):
+    match = next(m for m in (re.search(p, text, re.IGNORECASE) for p in config.RELAY_TO_YUKE_PATTERNS) if m)
+    assert match.group(1).strip().strip('"') == expected
+
+
+def test_ling_relay_cancel_and_move_on_never_send(monkeypatch):
+    import asyncio
+    import bot
+
+    monkeypatch.setattr(bot, "generate_companion_response", AsyncMock(return_value="hehe okay 💕"))
+    monkeypatch.setattr(bot, "_schedule_memory_analysis", lambda *args, **kwargs: None)
+
+    async def _test():
+        update = _mock_update(config.GIRLFRIEND_USER_ID)
+        context = MagicMock()
+        context.user_data = {}
+        context.bot.send_message = AsyncMock()
+
+        update.effective_message.text = "tell him i'm home"
+        await bot.handle_message(update, context)
+        update.effective_message.text = "nah"
+        await bot.handle_message(update, context)
+
+        update.effective_message.text = "tell him i'm home"
+        await bot.handle_message(update, context)
+        update.effective_message.text = "what should i eat tonight"  # moved on
+        await bot.handle_message(update, context)
+        update.effective_message.text = "ok"  # must not send the stale relay
+        await bot.handle_message(update, context)
+
+        context.bot.send_message.assert_not_awaited()
+        assert "pending_relay_to_yuke" not in context.user_data
+
+    asyncio.run(_test())
+
+
+def test_owner_stale_relay_is_dropped_when_he_moves_on(monkeypatch):
+    import asyncio
+    import bot
+
+    monkeypatch.setattr(bot, "generate_companion_response", AsyncMock(return_value="sure bro"))
+    monkeypatch.setattr(bot, "_schedule_memory_analysis", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bot, "is_query_about_ling", lambda text: False)
+
+    async def _test():
+        update = _mock_update(config.OWNER_USER_ID)
+        context = MagicMock()
+        context.user_data = {}
+        context.bot.send_message = AsyncMock()
+        update.effective_message.text = "tell ling good luck on the exam"
+        await bot.handle_message(update, context)
+        assert context.user_data.get("pending_relay")
+        update.effective_message.text = "anyway what's 2+2"
+        await bot.handle_message(update, context)
+        assert "pending_relay" not in context.user_data
+
+    asyncio.run(_test())
