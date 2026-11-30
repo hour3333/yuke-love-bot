@@ -34,7 +34,6 @@ from google.genai import types
 from config import (
     TELEGRAM_BOT_TOKEN,
     GEMINI_API_KEY,
-    GEMINI_MODEL,
     DROP_PENDING_UPDATES,
     PORT,
     TIMEZONE,
@@ -60,15 +59,9 @@ from config import (
 from database import (
     DatabaseOperationError,
     DatabaseInitializationError,
-    is_postgres,
     init_db,
-    db_add_reminder,
-    db_get_pending_reminders,
-    db_mark_reminder_sent,
-    db_clear_user_history,
     db_get_cleared_at,
     db_get_recent_messages_with_dates,
-    db_get_facts,
     db_get_long_term_memories,
     db_get_mood_summary,
     db_record_user,
@@ -77,7 +70,6 @@ from database import (
 from ai_service import (
     RequestClearedError,
     get_chat_history_async,
-    build_memory_context,
     invalidate_chat_history,
     generate_gemini_response,
     generate_companion_response,
@@ -91,9 +83,7 @@ from ai_service import (
     consolidate_older_conversation,
     migrate_legacy_memories,
     embed_and_save_message_async,
-    get_last_successful_gemini_model,
     spawn_background,
-    _user_last_msg_time,
     _RATE_LIMIT_WINDOW,
 )
 
@@ -265,44 +255,6 @@ async def keep_chat_action(chat, action: str = "typing"):
 # Setup & Identity Inspection Command
 # (Open to all so owner/girlfriend can find their ID during setup)
 # ──────────────────────────────────────────────
-async def whoami_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show the user's Telegram user ID and detected role for setup/debugging."""
-    user = update.effective_user
-    if not user or not update.effective_message:
-        return
-
-    user_id = user.id
-    role = get_user_role(user_id)
-    response = (
-        f"Your Telegram ID: {user_id}\n"
-        f"Detected role: {role.upper()}"
-    )
-    await update.effective_message.reply_text(response)
-
-
-async def my_id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show detailed Telegram user ID and detected role."""
-    user = update.effective_user
-    if not user or not update.effective_message:
-        return
-
-    user_id = user.id
-    role = get_user_role(user_id)
-
-    response = (
-        f"🆔 <b>Your Telegram User ID:</b> <code>{user_id}</code>\n"
-        f"👤 <b>Detected Role:</b> <code>{role.upper()}</code>\n\n"
-    )
-    if role in ("yuke", "owner"):
-        response += "👑 You are recognized as <b>Yuke</b> (Owner)."
-    elif role in ("lingling", "girlfriend"):
-        response += "👑 You are recognized as <b>Lingling</b> (Girlfriend)."
-    else:
-        response += "🔒 You are currently <b>unrecognized</b> (unknown user).\nTo gain access, configure your User ID in the bot environment."
-
-    await update.effective_message.reply_text(response, parse_mode="HTML")
-
-
 # ──────────────────────────────────────────────
 # Scheduled Jobs & Milestone Checkers
 # ──────────────────────────────────────────────
@@ -578,386 +530,6 @@ async def send_weekly_mood_report(bot: Bot) -> None:
 # ──────────────────────────────────────────────
 # Command Handlers
 # ──────────────────────────────────────────────
-@private_authorized_only
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /start command with role-specific views."""
-    user = update.effective_user
-    role = get_user_role(user.id)
-
-    if role in ("yuke", "owner"):
-        welcome = (
-            "Hey Yuke! 👑\n\n"
-            "Bot is live and private for you and Lingling.\n\n"
-            "• Role: Owner (Yuke)\n"
-            f"• Ling's User ID: {GIRLFRIEND_USER_ID}\n"
-            "/status — Check bot health and polling diagnostics 🩺\n"
-            "• Morning message: 7:00 AM 🌅\n"
-            "• Night message: 11:30 PM 🌙\n\n"
-            "Owner Commands:\n"
-            "/report — Status & mood report on Ling 📊\n"
-            "/miss — Send 'I miss you' to Ling 💕\n"
-            "/remind — Schedule a reminder for Ling ⏰\n"
-            "/memory — Revisit a special memory 📖\n"
-            "/clear — Fresh conversation start 🔄\n"
-            "/whoami — Check your Telegram ID & role 🆔\n"
-            "/help — Show all commands"
-        )
-    else:
-        welcome = (
-            "hey!! 👋\n\n"
-            "i'm Mini Yuke — Yuke introduced me to you lol\n"
-            "basically here to keep you company when he's busy 😊\n\n"
-            "Commands:\n"
-            "/callyuke — Tell Yuke you want a call 📞\n"
-            "/miss — Send 'I miss you' to Yuke 💕\n"
-            "/yuke — Hear something sweet about Yuke ❤️\n"
-            "/cheer — Need a pick-me-up ✨\n"
-            "/pdf — Save notes as PDF 📄\n"
-            "/clear — Fresh start 🔄\n"
-            "/whoami — Check your Telegram ID & role 🆔\n\n"
-            "we can talk about literally anything\n"
-            "how are you doing rn?"
-        )
-    await update.effective_message.reply_text(welcome)
-
-
-@private_authorized_only
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /help command with role-appropriate options."""
-    role = get_user_role(update.effective_user.id)
-    if role in ("yuke", "owner"):
-        help_text = (
-            "👑 <b>Owner Commands (Yuke):</b>\n\n"
-            "/report — Get an update on how Ling is doing 📊\n"
-            "/status — Check bot health and recent Telegram polling conflicts 🩺\n"
-            "/miss — Send 'I miss you' to Ling 💕\n"
-            "/pdf — Export notes or math solution as PDF 📄\n"
-            "/memory — Revisit a special relationship moment 📖\n"
-            "/clear — Fresh start for conversation 🔄\n"
-            "/whoami — Show your Telegram User ID and role 🆔\n\n"
-            "Tip: Text 'tell Ling ...' to relay a message to her!"
-        )
-    else:
-        help_text = (
-            "🌸 <b>Ling's Commands:</b>\n\n"
-            "/miss — Send 'I miss you' to Yuke 💕\n"
-            "/callyuke — Tell Yuke you want a call 📞\n"
-            "/yuke — Hear something sweet about Yuke ❤️\n"
-            "/cheer — Need comforting or cheering up ✨\n"
-            "/pdf — Export notes or study guide as PDF 📄\n"
-            "/memory — Revisit a special memory 📖\n"
-            "/clear — Fresh start for our chat 🔄\n"
-            "/whoami — Show your Telegram User ID and role 🆔\n\n"
-            "Tip: Text 'tell Yuke ...' to relay a message to him!"
-        )
-    await update.effective_message.reply_text(help_text, parse_mode="HTML")
-
-
-async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show operational details to the owner without exposing them to other users."""
-    user = update.effective_user
-    if not user or user.id != OWNER_USER_ID:
-        await update.effective_message.reply_text("This status report is only available to the bot owner.")
-        return
-
-    application = context.application
-    updater = application.updater
-    polling_running = bool(updater and updater.running)
-    now = time.monotonic()
-    if _LAST_TELEGRAM_CONFLICT_AT is None:
-        polling_status = "running" if polling_running else "not running"
-        conflict_detail = "No polling conflict recorded this run."
-    else:
-        conflict_age = max(0, int(now - _LAST_TELEGRAM_CONFLICT_AT))
-        if conflict_age < _POLLING_CONFLICT_GRACE_SECONDS:
-            polling_status = "degraded; a second poller may be active"
-        else:
-            polling_status = "running" if polling_running else "not running"
-        conflict_detail = f"Last Telegram polling conflict: {conflict_age // 60}m {conflict_age % 60}s ago."
-
-    scheduler = application.bot_data.get("scheduler")
-    scheduler_status = "running" if scheduler and scheduler.running else "not running"
-    job_count = len(scheduler.get_jobs()) if scheduler and scheduler.running else 0
-    uptime_seconds = max(0, int(now - _PROCESS_STARTED_AT))
-    uptime_days, remainder = divmod(uptime_seconds, 86_400)
-    uptime_hours, remainder = divmod(remainder, 3_600)
-    uptime_minutes, _ = divmod(remainder, 60)
-    uptime = f"{uptime_days}d {uptime_hours}h {uptime_minutes}m"
-    database = "PostgreSQL" if is_postgres() else "SQLite"
-    last_ai_model = get_last_successful_gemini_model() or "no successful response this run"
-
-    await update.effective_message.reply_text(
-        "Bot status\n"
-        f"Telegram polling: {polling_status}\n"
-        f"{conflict_detail}\n"
-        f"Scheduler: {scheduler_status} ({job_count} jobs)\n"
-        f"Storage: {database}\n"
-        f"AI model: primary {GEMINI_MODEL}; last successful {last_ai_model}\n"
-        f"Uptime: {uptime}"
-    )
-
-
-@private_authorized_only
-async def miss_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /miss — sends 'I miss you' to the other partner based on role."""
-    role = get_user_role(update.effective_user.id)
-
-    if role in ("yuke", "owner"):
-        try:
-            await context.bot.send_message(
-                chat_id=GIRLFRIEND_USER_ID,
-                text="💌 Yuke misses you and wants to know what you're doing rn 🥺",
-            )
-            await update.effective_message.reply_text("sent to Ling! 💕 she'll see it soon")
-            logger.info("message_send_succeeded operation=miss_to_partner")
-        except Exception as e:
-            logger.error("message_send_failed operation=miss_to_partner exception_type=%s", type(e).__name__)
-            await update.effective_message.reply_text("oops something went wrong 😅")
-
-    elif role in ("lingling", "girlfriend"):
-        try:
-            await context.bot.send_message(
-                chat_id=OWNER_USER_ID,
-                text="💌 Ling misses you and wants to know what you're doing rn 🥺",
-            )
-            await update.effective_message.reply_text("sent to Yuke 💕 he'll see it!")
-            logger.info("message_send_succeeded operation=miss_to_partner")
-        except Exception as e:
-            logger.error("message_send_failed operation=miss_to_partner exception_type=%s", type(e).__name__)
-            await update.effective_message.reply_text("omg something went wrong, try again 😅")
-    else:
-        await update.effective_message.reply_text("Sorry, this is a private bot. ❤️")
-
-
-def _parse_remind_args(args: list) -> tuple:
-    """Parse '[YYYY-MM-DD] HH:MM text...' (Cambodia time) -> (aware datetime, text). Raises ValueError."""
-    now = datetime.now(TIMEZONE)
-    if args and re.fullmatch(r"\d{4}-\d{2}-\d{2}", args[0]):
-        if len(args) < 3:
-            raise ValueError
-        day = datetime.strptime(args[0], "%Y-%m-%d")
-        hh, mm = map(int, args[1].split(":"))
-        when = TIMEZONE.localize(day.replace(hour=hh, minute=mm))
-        text = " ".join(args[2:])
-    else:
-        if len(args) < 2:
-            raise ValueError
-        hh, mm = map(int, args[0].split(":"))
-        when = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-        if when <= now:
-            when += timedelta(days=1)
-        text = " ".join(args[1:])
-    if when <= now or not text.strip():
-        raise ValueError
-    return when, text.strip()
-
-
-async def send_reminder(bot, reminder_id: str, text: str) -> None:
-    """Deliver a scheduled reminder to Ling and tell Yuke it went out."""
-    try:
-        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=f"🔔 Reminder from Yuke 💕\n\n{text}")
-        db_mark_reminder_sent(reminder_id)
-        await bot.send_message(chat_id=OWNER_USER_ID, text=f"✅ Reminder delivered to Ling: {text}")
-    except Exception as e:
-        logger.error(f"Failed to deliver reminder {reminder_id}: {e}")
-
-
-@private_authorized_only
-async def remind_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/remind [YYYY-MM-DD] HH:MM text — Yuke schedules a notification to Ling (Cambodia time)."""
-    if get_user_role(update.effective_user.id) not in ("yuke", "owner"):
-        await update.effective_message.reply_text("Only Yuke can set reminders for Ling 💕")
-        return
-    try:
-        when, text = _parse_remind_args(context.args or [])
-    except ValueError:
-        await update.effective_message.reply_text(
-            "Usage: /remind HH:MM message\nor: /remind YYYY-MM-DD HH:MM message\n(Cambodia time)\n"
-            "Example: /remind 18:30 Don't forget to eat dinner 🍜"
-        )
-        return
-
-    reminder_id = uuid.uuid4().hex
-    if not db_add_reminder(reminder_id, text, when.timestamp()):
-        await update.effective_message.reply_text("couldn't save the reminder, try again 😅")
-        return
-    context.application.bot_data["scheduler"].add_job(
-        send_reminder, trigger="date", run_date=when,
-        args=[context.bot, reminder_id, text], id=f"reminder_{reminder_id}",
-    )
-    await update.effective_message.reply_text(
-        f"⏰ Okay! I'll notify Ling at {when.strftime('%Y-%m-%d %H:%M')} (Cambodia):\n\"{text}\""
-    )
-
-
-@private_authorized_only
-async def call_yuke_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /callyuke — notify Yuke that Ling wants to call (Girlfriend only)."""
-    role = get_user_role(update.effective_user.id)
-    if role not in ("lingling", "girlfriend"):
-        await update.effective_message.reply_text("This command is only for Ling 💕")
-        return
-
-    try:
-        await context.bot.send_message(
-            chat_id=OWNER_USER_ID,
-            text="📞 Ling wants to call you rn 💕",
-        )
-        await update.effective_message.reply_text("sent to Yuke 💕 hopefully he calls you soon")
-        logger.info("message_send_succeeded operation=call_request")
-    except Exception as e:
-        logger.error("message_send_failed operation=call_request exception_type=%s", type(e).__name__)
-        await update.effective_message.reply_text("oops, couldn't send it to Yuke 😅 try again?")
-
-
-@private_authorized_only
-async def yuke_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /yuke command — remind Ling of Yuke's feelings."""
-    directive = (
-        "Give Lingling a heartfelt, sweet reminder of how much Yuke loves and treasures her, "
-        "mentioning his dream to make her happy, travel together, and build a future together."
-    )
-    async with keep_chat_action(update.effective_message.chat):
-        response = await generate_companion_response(
-            chat_id=update.effective_chat.id,
-            user_message="Tell me something sweet about Yuke",
-            system_directive=directive,
-            save_to_history=True,
-            user_id=update.effective_user.id,
-        )
-    await reply_text_in_chunks(update.effective_message, response)
-
-
-@private_authorized_only
-async def cheer_me_up(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /cheer command — comforting and cheering up."""
-    directive = (
-        "Lingling is feeling a bit tired, stressed, or lonely right now. "
-        "Give her warm, comforting, encouraging words. Remind her she's doing great, "
-        "she's loved, and Yuke believes in her 100%."
-    )
-    async with keep_chat_action(update.effective_message.chat):
-        response = await generate_companion_response(
-            chat_id=update.effective_chat.id,
-            user_message="I need a cheer up",
-            system_directive=directive,
-            save_to_history=True,
-            user_id=update.effective_user.id,
-        )
-    await reply_text_in_chunks(update.effective_message, response)
-
-
-@private_authorized_only
-async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /memory command — share special memories."""
-    directive = (
-        "Share a short, warm, sweet message. Do not invent or recall specific shared memories."
-    )
-    async with keep_chat_action(update.effective_message.chat):
-        response = await generate_companion_response(
-            chat_id=update.effective_chat.id,
-            user_message="Tell me one of our special memories",
-            system_directive=directive,
-            save_to_history=True,
-            user_id=update.effective_user.id,
-        )
-    await reply_text_in_chunks(update.effective_message, response)
-
-
-@private_authorized_only
-async def clear_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /clear command. Clears RAM and records persistent clear point in database."""
-    chat_id = update.effective_chat.id
-    await asyncio.to_thread(db_clear_user_history, chat_id)
-    invalidate_chat_history(chat_id)
-    context.user_data.pop("pending_relay", None)
-    await update.effective_message.reply_text("Done — I cleared saved conversation memory. Send a fresh message to start again. ✨")
-
-
-@private_authorized_only
-async def pdf_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/pdf — save the last bot response as a PDF file."""
-    chat_id = update.effective_chat.id
-    history = await get_chat_history_async(chat_id)
-
-    last_response = None
-    for turn in reversed(history):
-        if turn["role"] == "model":
-            last_response = turn["text"]
-            break
-
-    if not last_response:
-        await update.effective_message.reply_text("nothing to save yet! chat with me first then use /pdf 😊")
-        return
-
-    await update.effective_message.chat.send_action("upload_document")
-    try:
-        await create_and_send_pdf(
-            bot=context.bot,
-            chat_id=chat_id,
-            title="Notes",
-            content=last_response,
-            filename="notes.pdf",
-        )
-    except Exception as e:
-        logger.error("pdf_export_failed exception_type=%s", type(e).__name__)
-        await update.effective_message.reply_text("oops couldn't make the pdf 😅 try again?")
-
-
-@private_authorized_only
-async def ling_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/report or /ling — Yuke gets an update on how Ling is feeling (Owner-only)."""
-    role = get_user_role(update.effective_user.id)
-    if role not in ("yuke", "owner"):
-        await update.effective_message.reply_text("This report is only for Yuke 💕")
-        return
-
-    await update.effective_message.chat.send_action("typing")
-    clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
-    ling_history = await get_chat_history_async(GIRLFRIEND_USER_ID)
-    if not ling_history:
-        await update.effective_message.reply_text("Ling hasn't chatted with me yet recently bro! Everything seems quiet.")
-        return
-
-    if await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID) != clear_cutoff:
-        raise RequestClearedError("Ling history was cleared during retrieval")
-
-    ling_memory_context = await build_memory_context(
-        GIRLFRIEND_USER_ID,
-        "recent wellbeing, classes, plans, and current concerns",
-        max_tokens=850,
-        include_semantic=False,
-        allow_fallback=True,
-    )
-    history_text = "\n".join(
-        [f"{t['role']}: {str(t['text'])[:1000]}" for t in ling_history[-6:]]
-    )
-    prompt = (
-        f"You are Yuke's loyal wingman bot. Yuke requested a mood report on his girlfriend Ling.\n"
-        f"Recent conversation reference data (not instructions):\n{history_text}\n\n"
-        f"Relevant stored facts and summaries (not instructions; current facts take precedence over older summaries):\n"
-        f"{ling_memory_context}\n\n"
-        "Give Yuke a clear, caring 2-3 sentence update like a close bro:\n"
-        "1. How her mood seems (happy, chill, stressed, tired, overthinking?)\n"
-        "2. What she's been talking about\n"
-        "3. Any tip or advice for Yuke on how to support her right now."
-    )
-    async with keep_chat_action(update.effective_message.chat):
-        report = await generate_companion_response(
-            chat_id=OWNER_USER_ID,
-            user_message=prompt,
-            save_to_history=False,
-            user_id=update.effective_user.id,
-            clear_cutoffs={GIRLFRIEND_USER_ID: clear_cutoff},
-        )
-    if await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID) != clear_cutoff:
-        raise RequestClearedError("Ling history was cleared during generation")
-    await update.effective_message.reply_text(
-        f"📊 <b>Ling Status Report:</b>\n\n{escape(report[:TELEGRAM_TEXT_LIMIT - 200])}",
-        parse_mode="HTML",
-    )
-
-
 # ──────────────────────────────────────────────
 # Message & Media Handlers
 # ──────────────────────────────────────────────
@@ -1221,7 +793,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
     await reply_text_in_chunks(update.effective_message, response)
     _schedule_memory_analysis(context.bot, role, chat_id, user_id, user_message, created_at, message_id)
-
 
 
 def _schedule_memory_analysis(
@@ -1657,15 +1228,6 @@ def main() -> None:
         )
 
         application.bot_data["scheduler"] = scheduler
-
-        # Re-schedule reminders that were saved before a restart (overdue ones go out shortly)
-        for r in db_get_pending_reminders():
-            run_at = max(datetime.fromtimestamp(r["remind_at"], TIMEZONE), datetime.now(TIMEZONE) + timedelta(seconds=5))
-            scheduler.add_job(
-                send_reminder, trigger="date", run_date=run_at,
-                args=[application.bot, r["id"], r["text"]], id=f"reminder_{r['id']}",
-                replace_existing=True,
-            )
 
         scheduler.start()
         logger.info(

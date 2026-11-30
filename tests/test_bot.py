@@ -236,81 +236,6 @@ def test_access_control_three_accounts():
     asyncio.run(_test())
 
 
-def test_role_restricted_features():
-    """Test requirement 4 & 6: Owner cannot access girlfriend-only, and girlfriend cannot access owner-only."""
-    import asyncio
-    import bot
-    async def _test():
-        # 1. /report is Owner-only
-        mock_gf_update = _mock_update(config.GIRLFRIEND_USER_ID)
-
-        await bot.ling_report_command(mock_gf_update, MagicMock())
-        mock_gf_update.effective_message.reply_text.assert_called_once_with("This report is only for Yuke 💕")
-
-        # 2. /callyuke is Girlfriend-only
-        mock_owner_update = _mock_update(config.OWNER_USER_ID)
-
-        await bot.call_yuke_command(mock_owner_update, MagicMock())
-        mock_owner_update.effective_message.reply_text.assert_called_once_with("This command is only for Ling 💕")
-
-    asyncio.run(_test())
-
-
-def test_myid_command_all_three_accounts():
-    """Test requirement 8: /myid works for owner, girlfriend, and unknown accounts."""
-    import asyncio
-    import bot
-    async def _test():
-        # 1. Owner running /myid
-        owner_update = _mock_update(config.OWNER_USER_ID)
-        await bot.my_id_command(owner_update, MagicMock())
-        owner_text = owner_update.effective_message.reply_text.call_args[0][0]
-        assert str(config.OWNER_USER_ID) in owner_text
-        assert "YUKE" in owner_text.upper()
-
-        # 2. Girlfriend running /myid
-        gf_update = _mock_update(config.GIRLFRIEND_USER_ID)
-        await bot.my_id_command(gf_update, MagicMock())
-        gf_text = gf_update.effective_message.reply_text.call_args[0][0]
-        assert str(config.GIRLFRIEND_USER_ID) in gf_text
-        assert "LINGLING" in gf_text.upper()
-
-        # 3. Unknown user running /myid
-        unknown_update = _mock_update(999111222)
-        await bot.my_id_command(unknown_update, MagicMock())
-        unknown_text = unknown_update.effective_message.reply_text.call_args[0][0]
-        assert "999111222" in unknown_text
-        assert "UNKNOWN" in unknown_text.upper()
-
-    asyncio.run(_test())
-
-
-def test_whoami_command_all_three_accounts():
-    """Test /whoami returns exact requested format: user ID and detected role."""
-    import asyncio
-    import bot
-    async def _test():
-        # 1. Yuke
-        yuke_update = _mock_update(config.OWNER_USER_ID)
-        await bot.whoami_command(yuke_update, MagicMock())
-        yuke_text = yuke_update.effective_message.reply_text.call_args[0][0]
-        assert yuke_text == f"Your Telegram ID: {config.OWNER_USER_ID}\nDetected role: YUKE"
-
-        # 2. Lingling
-        ling_update = _mock_update(config.GIRLFRIEND_USER_ID)
-        await bot.whoami_command(ling_update, MagicMock())
-        ling_text = ling_update.effective_message.reply_text.call_args[0][0]
-        assert ling_text == f"Your Telegram ID: {config.GIRLFRIEND_USER_ID}\nDetected role: LINGLING"
-
-        # 3. Unknown
-        unk_update = _mock_update(888777666)
-        await bot.whoami_command(unk_update, MagicMock())
-        unk_text = unk_update.effective_message.reply_text.call_args[0][0]
-        assert unk_text == "Your Telegram ID: 888777666\nDetected role: UNKNOWN"
-
-    asyncio.run(_test())
-
-
 def test_dynamic_system_prompts():
     """Test dynamic system prompts per role."""
     prompt_yuke = config.get_system_prompt_for_role("yuke")
@@ -789,116 +714,6 @@ def test_private_authorization_requires_user_and_private_chat():
                 assert response == "Sorry, this is a private bot. ❤️"
 
         assert allowed_calls == [config.OWNER_USER_ID]
-
-    asyncio.run(_test())
-
-
-def test_clear_hides_pre_clear_records_from_all_retrievals():
-    import asyncio
-    import bot
-
-    user_id = config.OWNER_USER_ID
-    old_at = time.time() - 60
-    old_date = config.get_cambodia_date(old_at)
-    old_text = "preclear private sentinel violet"
-
-    database.db_save_message(user_id, "user", old_text, date_str=old_date, created_at=old_at)
-    database.db_save_fact(user_id, "preclear favorite", created_at=old_at)
-    database.db_log_mood(user_id, 2, "stressed", created_at=old_at)
-    database.db_save_memory_item(
-        user_id, "detail", old_text, old_text, date_str=old_date, created_at=old_at
-    )
-    database.db_save_or_update_summary(user_id, old_date, old_text, created_at=old_at)
-    database.db_save_user_profile(user_id, {"favorite_things": [old_text]}, updated_at=old_at)
-    database.db_save_embedding(user_id, old_text, [1.0, 0.0], created_at=old_at)
-
-    assert database.db_load_recent_history(user_id)
-    assert database.db_search_messages_by_keyword(user_id, "violet")
-    assert database.db_search_messages_by_date(user_id, old_date)
-    assert database.db_search_similar_messages(user_id, [1.0, 0.0], threshold=0.9)
-    assert database.db_get_memories_for_user(user_id)
-    assert database.db_get_recent_summaries(user_id)
-
-    async def _clear():
-        update = _mock_update(user_id)
-        context = MagicMock()
-        context.user_data = {"pending_relay": "private relay text"}
-        ai_service.chat_histories[user_id] = [{"role": "user", "text": old_text}]
-        await bot.clear_memory(update, context)
-        assert "pending_relay" not in context.user_data
-        assert update.effective_message.reply_text.called
-
-    asyncio.run(_clear())
-    cleared_at = database.db_get_cleared_at(user_id)
-
-    assert database.db_load_recent_history(user_id) == []
-    assert database.db_get_recent_messages_with_dates(user_id) == []
-    assert database.db_search_messages_by_keyword(user_id, "violet") == []
-    assert database.db_search_messages_by_date(user_id, old_date) == []
-    assert database.db_search_similar_messages(user_id, [1.0, 0.0], threshold=0.9) == []
-    assert database.db_get_facts(user_id) == []
-    assert database.db_get_mood_summary(user_id, days=3650) == []
-    assert database.db_get_memories_for_user(user_id) == []
-    assert database.db_get_recent_summaries(user_id) == []
-    assert database.db_get_user_profile(user_id)["favorite_things"] == []
-
-    new_at = cleared_at + 1
-    database.db_save_message(user_id, "user", "new after clear", date_str=old_date, created_at=new_at)
-    database.db_save_fact(user_id, "new favorite", created_at=new_at)
-    database.db_log_mood(user_id, 4, "happy", created_at=new_at)
-    database.db_save_memory_item(
-        user_id, "detail", "new detail", "new after clear", date_str=old_date, created_at=new_at
-    )
-    database.db_save_or_update_summary(user_id, old_date, "new summary", created_at=new_at)
-    database.db_save_user_profile(user_id, {"favorite_things": ["new favorite"]}, updated_at=new_at)
-    database.db_save_embedding(user_id, "new semantic text", [1.0, 0.0], created_at=new_at)
-
-    assert [m["text"] for m in database.db_load_recent_history(user_id)] == ["new after clear"]
-    assert [m["text"] for m in database.db_search_messages_by_keyword(user_id, "new after")] == ["new after clear"]
-    assert [m["text"] for m in database.db_search_messages_by_date(user_id, old_date)] == ["new after clear"]
-    assert database.db_get_facts(user_id) == ["new favorite"]
-    assert [m["label"] for m in database.db_get_mood_summary(user_id, days=3650)] == ["happy"]
-    assert [m["content"] for m in database.db_get_memories_for_user(user_id)] == ["new detail"]
-    assert [m["summary"] for m in database.db_get_recent_summaries(user_id)] == ["new summary"]
-    assert database.db_get_user_profile(user_id)["favorite_things"] == ["new favorite"]
-    similar = database.db_search_similar_messages(user_id, [1.0, 0.0], threshold=0.9)
-    assert [m["text"] for m in similar] == ["new semantic text"]
-
-
-def test_clear_prevents_old_history_from_report_and_ai_context():
-    import asyncio
-    import bot
-    from unittest.mock import patch
-
-    user_id = config.GIRLFRIEND_USER_ID
-    old_at = time.time() - 60
-    secret_text = "old private report sentinel amethyst"
-    database.db_save_message(user_id, "user", secret_text, created_at=old_at)
-    ai_service.chat_histories[user_id] = [{"role": "user", "text": secret_text}]
-
-    async def _test():
-        clear_update = _mock_update(user_id)
-        clear_context = MagicMock()
-        clear_context.user_data = {}
-        await bot.clear_memory(clear_update, clear_context)
-
-        report_update = _mock_update(config.OWNER_USER_ID)
-        await bot.ling_report_command(report_update, MagicMock())
-        assert not any(secret_text in str(call) for call in report_update.effective_message.reply_text.call_args_list)
-
-        answer = await ai_service.answer_yuke_query_about_ling(
-            "what did ling say about amethyst?", config.OWNER_USER_ID
-        )
-        assert secret_text not in answer
-
-        mock_generate = AsyncMock(return_value="fresh answer")
-        with patch("ai_service.generate_gemini_response", mock_generate):
-            await ai_service.generate_companion_response(
-                chat_id=user_id,
-                user_id=user_id,
-                user_message="fresh question",
-            )
-        assert secret_text not in repr(mock_generate.call_args.args[0])
 
     asyncio.run(_test())
 
@@ -1515,23 +1330,6 @@ def test_memory_context_is_authorized_bounded_and_does_not_log_contents(monkeypa
     assert secret_memory in context
     assert len(context) <= 800
     assert secret_memory not in caplog.text
-
-
-def test_reminders_persistence_and_parsing():
-    import uuid
-    import bot
-    when, text = bot._parse_remind_args(["23:59", "drink", "water"])
-    assert text == "drink water" and when.tzinfo is not None
-    with pytest.raises(ValueError):
-        bot._parse_remind_args(["2000-01-01", "10:00", "past"])
-    with pytest.raises(ValueError):
-        bot._parse_remind_args(["10:00"])
-
-    rid = uuid.uuid4().hex
-    assert database.db_add_reminder(rid, "eat dinner", time.time() + 60)
-    assert any(r["id"] == rid for r in database.db_get_pending_reminders())
-    database.db_mark_reminder_sent(rid)
-    assert not any(r["id"] == rid for r in database.db_get_pending_reminders())
 
 
 # ──────────────────────────────────────────────
@@ -2173,5 +1971,111 @@ def test_owner_stale_relay_is_dropped_when_he_moves_on(monkeypatch):
         update.effective_message.text = "anyway what's 2+2"
         await bot.handle_message(update, context)
         assert "pending_relay" not in context.user_data
+
+    asyncio.run(_test())
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("how is ling doing", True),
+    ("how's my gf", True),
+    ("is she okay", True),
+    ("give me an update on her", True),
+    ("idk how she does it", False),
+    ("how she laughed was so cute", False),
+    ("she said the report on her desk is due", False),
+])
+def test_how_is_ling_only_matches_real_questions(text, expected):
+    assert any(re.search(p, text) for p in config.HOW_IS_LING_PATTERNS) is expected
+
+
+def test_clear_hides_pre_clear_records_from_all_retrievals():
+    user_id = config.OWNER_USER_ID
+    old_at = time.time() - 60
+    old_date = config.get_cambodia_date(old_at)
+    old_text = "preclear private sentinel violet"
+
+    database.db_save_message(user_id, "user", old_text, date_str=old_date, created_at=old_at)
+    database.db_save_fact(user_id, "preclear favorite", created_at=old_at)
+    database.db_log_mood(user_id, 2, "stressed", created_at=old_at)
+    database.db_save_memory_item(
+        user_id, "detail", old_text, old_text, date_str=old_date, created_at=old_at
+    )
+    database.db_save_or_update_summary(user_id, old_date, old_text, created_at=old_at)
+    database.db_save_user_profile(user_id, {"favorite_things": [old_text]}, updated_at=old_at)
+    database.db_save_embedding(user_id, old_text, [1.0, 0.0], created_at=old_at)
+
+    assert database.db_load_recent_history(user_id)
+    assert database.db_search_messages_by_keyword(user_id, "violet")
+    assert database.db_search_messages_by_date(user_id, old_date)
+    assert database.db_search_similar_messages(user_id, [1.0, 0.0], threshold=0.9)
+    assert database.db_get_memories_for_user(user_id)
+    assert database.db_get_recent_summaries(user_id)
+
+    ai_service.chat_histories[user_id] = [{"role": "user", "text": old_text}]
+    database.db_clear_user_history(user_id)
+    ai_service.invalidate_chat_history(user_id)
+    cleared_at = database.db_get_cleared_at(user_id)
+
+    assert database.db_load_recent_history(user_id) == []
+    assert database.db_get_recent_messages_with_dates(user_id) == []
+    assert database.db_search_messages_by_keyword(user_id, "violet") == []
+    assert database.db_search_messages_by_date(user_id, old_date) == []
+    assert database.db_search_similar_messages(user_id, [1.0, 0.0], threshold=0.9) == []
+    assert database.db_get_facts(user_id) == []
+    assert database.db_get_mood_summary(user_id, days=3650) == []
+    assert database.db_get_memories_for_user(user_id) == []
+    assert database.db_get_recent_summaries(user_id) == []
+    assert database.db_get_user_profile(user_id)["favorite_things"] == []
+
+    new_at = cleared_at + 1
+    database.db_save_message(user_id, "user", "new after clear", date_str=old_date, created_at=new_at)
+    database.db_save_fact(user_id, "new favorite", created_at=new_at)
+    database.db_log_mood(user_id, 4, "happy", created_at=new_at)
+    database.db_save_memory_item(
+        user_id, "detail", "new detail", "new after clear", date_str=old_date, created_at=new_at
+    )
+    database.db_save_or_update_summary(user_id, old_date, "new summary", created_at=new_at)
+    database.db_save_user_profile(user_id, {"favorite_things": ["new favorite"]}, updated_at=new_at)
+    database.db_save_embedding(user_id, "new semantic text", [1.0, 0.0], created_at=new_at)
+
+    assert [m["text"] for m in database.db_load_recent_history(user_id)] == ["new after clear"]
+    assert [m["text"] for m in database.db_search_messages_by_keyword(user_id, "new after")] == ["new after clear"]
+    assert [m["text"] for m in database.db_search_messages_by_date(user_id, old_date)] == ["new after clear"]
+    assert database.db_get_facts(user_id) == ["new favorite"]
+    assert [m["label"] for m in database.db_get_mood_summary(user_id, days=3650)] == ["happy"]
+    assert [m["content"] for m in database.db_get_memories_for_user(user_id)] == ["new detail"]
+    assert [m["summary"] for m in database.db_get_recent_summaries(user_id)] == ["new summary"]
+    assert database.db_get_user_profile(user_id)["favorite_things"] == ["new favorite"]
+    similar = database.db_search_similar_messages(user_id, [1.0, 0.0], threshold=0.9)
+    assert [m["text"] for m in similar] == ["new semantic text"]
+
+
+def test_clear_prevents_old_history_from_report_and_ai_context():
+    import asyncio
+    from unittest.mock import patch
+
+    user_id = config.GIRLFRIEND_USER_ID
+    old_at = time.time() - 60
+    secret_text = "old private report sentinel amethyst"
+    database.db_save_message(user_id, "user", secret_text, created_at=old_at)
+    ai_service.chat_histories[user_id] = [{"role": "user", "text": secret_text}]
+
+    async def _test():
+        database.db_clear_user_history(user_id)
+        ai_service.invalidate_chat_history(user_id)
+
+        answer = await ai_service.answer_yuke_query_about_ling(
+            "what did ling say about amethyst?", config.OWNER_USER_ID
+        )
+        assert secret_text not in answer
+
+        mock_generate = AsyncMock(return_value="fresh answer")
+        with patch("ai_service.generate_gemini_response", mock_generate):
+            await ai_service.generate_companion_response(
+                chat_id=user_id,
+                user_id=user_id,
+                user_message="fresh question",
+            )
+        assert secret_text not in repr(mock_generate.call_args.args[0])
 
     asyncio.run(_test())
