@@ -47,6 +47,7 @@ from config import (
     MAX_HISTORY_CONTEXT_TOKENS,
     MEMORY_CONSOLIDATION_THRESHOLD,
     MEMORY_IMPORTANCE_THRESHOLD,
+    LING_MEMORY_IMPORTANCE_THRESHOLD,
     MEMORY_DEBUG_SCORES,
 )
 from database import (
@@ -1034,7 +1035,8 @@ async def _save_structured_memory_records(
         except (TypeError, ValueError):
             continue
         explicit_correction = bool(record.get("explicit_correction")) or correction_signal
-        if importance < MEMORY_IMPORTANCE_THRESHOLD and not (
+        threshold = LING_MEMORY_IMPORTANCE_THRESHOLD if user_id == GIRLFRIEND_USER_ID else MEMORY_IMPORTANCE_THRESHOLD
+        if importance < threshold and not (
             (explicit_request or explicit_correction) and importance >= 0.4
         ):
             continue
@@ -1158,12 +1160,14 @@ Perform a complete psychological and contextual evaluation across these dimensio
    - favorite_things: any new favorite foods, hobbies, items
    - ongoing_topics: active classes, projects, activities
    - recurring_concerns: worries or stressors
-6. long_term_memories: durable facts only. Each object has entity (self, Lingling, Yuke, or relationship),
+6. long_term_memories: everything personal she shares — even small things (what she ate, how her day went,
+   people she mentions, places, plans, feelings about things, likes/dislikes, school, health). Each object has entity (self, Lingling, Yuke, or relationship),
    category (identity, relationship, preference, date, event, plan, promise, personal_history, education, business, general),
    key (stable snake_case subject such as birthday, favorite_color, business, or university), content (one concise fact),
    importance (0.0-1.0), confidence (0.0-1.0), explicit_correction (true only for an explicit correction),
    and optional related_entities. Preserve important dates, preferences, promises, plans, personal history,
-   major events, repeated facts, and explicit "remember this" statements. Skip greetings and filler.
+   major events, repeated facts, and explicit "remember this" statements. Use lower importance (0.3-0.5)
+   for small everyday details instead of dropping them. Skip only pure greetings and filler.
 
 STRICT GROUNDING: Do not invent facts or assume feelings not expressed.
 Output strictly valid JSON with this exact structure:
@@ -1236,13 +1240,15 @@ Output strictly valid JSON with this exact structure:
         # 3. Save everything learned into the single canonical memory store.
         # The canonical layer provides stable keys/entities and safely merges
         # repeated mentions. Keep compatibility with older Gemini JSON replies.
-        long_term_records = data.get("long_term_memories") or []
-        if not long_term_records:
-            long_term_records = [
-                {"entity": "self", "category": "general", "content": fact,
-                 "importance": 0.65, "confidence": 0.65}
-                for fact in data.get("facts") or [] if isinstance(fact, str)
-            ]
+        # Keep both the structured memories and the plain facts list: the store
+        # merges repeats by key, so nothing she shares gets dropped.
+        long_term_records = list(data.get("long_term_memories") or [])
+        long_term_records.extend(
+            {"entity": "self", "category": "general", "content": fact.strip(),
+             "importance": 0.6, "confidence": 0.65}
+            for fact in data.get("facts") or []
+            if isinstance(fact, str) and len(fact.strip()) > 3 and "NONE" not in fact.upper()
+        )
         await _save_structured_memory_records(
             user_id,
             long_term_records,

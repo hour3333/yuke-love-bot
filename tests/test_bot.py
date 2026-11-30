@@ -1628,3 +1628,40 @@ def test_migrate_legacy_memories_copies_once(monkeypatch):
     assert contents["Visit grandma on Sunday"]["category"] == "plan"
     assert contents["Favorite: iced latte"]["category"] == "favorite"
     assert all(m["mention_count"] == 1 for m in ltm)
+
+
+def test_ling_small_details_are_remembered_but_not_for_others():
+    import asyncio
+
+    record = {"entity": "self", "category": "general", "content": "Had iced coffee after class", "importance": 0.35}
+    saved_ling = asyncio.run(ai_service._save_structured_memory_records(
+        config.GIRLFRIEND_USER_ID, [record], "had iced coffee after class today"))
+    saved_other = asyncio.run(ai_service._save_structured_memory_records(
+        99112233, [record], "had iced coffee after class today"))
+    assert saved_ling == 1
+    assert saved_other == 0
+    assert any("iced coffee" in m["content"] for m in database.db_get_long_term_memories(config.GIRLFRIEND_USER_ID))
+
+
+def test_holistic_keeps_plain_facts_alongside_structured_memories():
+    import asyncio
+    from unittest.mock import patch
+
+    uid = 55667788
+    json_response = """{
+        "emotional_state": {"score": 4, "label": "happy"},
+        "distress": {"is_distressed": false, "summary": null},
+        "facts": ["Her best friend is called Srey Pich"],
+        "memories": [],
+        "profile_updates": {},
+        "long_term_memories": [
+            {"entity": "self", "category": "preference", "key": "favorite_drink",
+             "content": "Favorite drink is iced matcha", "importance": 0.7, "confidence": 0.8}
+        ]
+    }"""
+    with patch("ai_service.generate_gemini_response", AsyncMock(return_value=json_response)):
+        asyncio.run(ai_service.analyze_ling_message_holistically(
+            ling_message="my bff srey pich and i got iced matcha", user_id=uid, bot=MagicMock()))
+    contents = [m["content"] for m in database.db_get_long_term_memories(uid)]
+    assert "Favorite drink is iced matcha" in contents
+    assert "Her best friend is called Srey Pich" in contents

@@ -121,6 +121,13 @@ except ValueError:
     raise ValueError("MEMORY_IMPORTANCE_THRESHOLD must be between 0 and 1") from None
 if not 0.0 <= MEMORY_IMPORTANCE_THRESHOLD <= 1.0:
     raise ValueError("MEMORY_IMPORTANCE_THRESHOLD must be between 0 and 1")
+# Ling: remember (almost) everything she shares, not just "important" facts.
+try:
+    LING_MEMORY_IMPORTANCE_THRESHOLD = float(os.getenv("LING_MEMORY_IMPORTANCE_THRESHOLD", "0.3"))
+except ValueError:
+    raise ValueError("LING_MEMORY_IMPORTANCE_THRESHOLD must be between 0 and 1") from None
+if not 0.0 <= LING_MEMORY_IMPORTANCE_THRESHOLD <= 1.0:
+    raise ValueError("LING_MEMORY_IMPORTANCE_THRESHOLD must be between 0 and 1")
 DISTRESS_ALERT_COOLDOWN = 600  # 10 minutes between alerts
 
 # PDF & Font Configuration
