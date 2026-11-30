@@ -25,22 +25,20 @@ except ValueError:
     raise ValueError("PORT must be a numeric TCP port") from None
 if not 1 <= PORT <= 65535:
     raise ValueError("PORT must be between 1 and 65535")
-LOCAL_RUN = os.getenv("LOCAL_RUN", "false").lower() in ("true", "1", "yes")
-WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
-
 # ──────────────────────────────────────────────
 # Gemini AI Models
-# Highly available, low-latency models with verified 200 OK status
+# Primary model followed by supported fallbacks.
 # ──────────────────────────────────────────────
-GEMINI_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-flash-lite-latest").strip().strip("'\"")
+GEMINI_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-3.8-flash").strip().strip("'\"")
 GEMINI_MODELS = tuple(dict.fromkeys((
     GEMINI_MODEL,
-    "gemini-flash-lite-latest",
+    "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-3-flash-preview",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
 )))
+DROP_PENDING_UPDATES = (os.getenv("DROP_PENDING_UPDATES", "false").strip().lower() in {"1", "true", "yes", "on"})
 
 # ──────────────────────────────────────────────
 # User & Authorization Configuration
@@ -113,6 +111,13 @@ MAX_HISTORY_MESSAGES = _bounded_int("MAX_HISTORY_MESSAGES", 30, 10, 50)
 MAX_HISTORY_CONTEXT_TOKENS = _bounded_int("MAX_HISTORY_CONTEXT_TOKENS", 3000, 500, 8000)
 MEMORY_CONTEXT_MAX_TOKENS = _bounded_int("MEMORY_CONTEXT_MAX_TOKENS", 1400, 200, 4000)
 MEMORY_CONSOLIDATION_THRESHOLD = _bounded_int("MEMORY_CONSOLIDATION_THRESHOLD", 25, 10, 100)
+
+# Gemini timeouts. Without them, one stalled network request (for example after
+# switching Wi-Fi) can hang a reply forever and leave the user without an answer.
+# Per attempt: a slow model is abandoned and the next fallback model is tried.
+GEMINI_REQUEST_TIMEOUT_SECONDS = _bounded_int("GEMINI_REQUEST_TIMEOUT_SECONDS", 15, 5, 600)
+# Across all models and retries for one reply; afterwards the fallback reply is sent.
+GEMINI_TOTAL_TIMEOUT_SECONDS = _bounded_int("GEMINI_TOTAL_TIMEOUT_SECONDS", 120, 10, 1800)
 SEMANTIC_SEARCH_CANDIDATE_LIMIT = _bounded_int("SEMANTIC_SEARCH_CANDIDATE_LIMIT", 5000, 100, 10000)
 MEMORY_DEBUG_SCORES = os.getenv("MEMORY_DEBUG_SCORES", "false").lower() in ("true", "1", "yes")
 try:
