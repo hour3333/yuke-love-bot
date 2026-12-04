@@ -1876,20 +1876,17 @@ def is_query_about_ling(user_message: str) -> bool:
             return False
 
     ling_pattern = r"(?:lingling|ling|she|her)"
+    # Only whole questions about her count, not any sentence that mentions her
+    # ("should I call her today", "what did I buy for her birthday").
+    lead = r"^(?:(?:yo|hey|bro|so|ok|okay|and|wait)[,\s]+)*"
 
     query_patterns = [
         # "what did/was/has ling/she say/said/talk/talking/mention/ask/text/discuss..."
         rf"what\s+(?:did|was|has|is)\s+{ling_pattern}\s+(?:say|said|talking|talk|mention|asking|ask|text|message|tell|discuss)",
         # "what was she/ling talking about / doing / up to"
         rf"what\s+was\s+{ling_pattern}\s+(?:talking\s+about|doing|up\s+to)",
-        # "what did she/ling ask"
-        rf"what\s+did\s+{ling_pattern}\s+ask",
-        # "what did she/ling say about <topic>"
-        rf"what\s+did\s+{ling_pattern}\s+say\s+about",
-        # "what did she/ling text"
-        rf"what\s+did\s+{ling_pattern}\s+text",
-        # Questions about a past event or Yuke's prior mention of Ling.
-        r"what\s+(?:happened|did|was)\b.{0,80}\b(?:lingling|ling|her)\b",
+        # "what happened ... ling" (her name only: "her" alone is too broad)
+        r"what\s+(?:happened|did|was)\b.{0,80}\b(?:lingling|ling)\b",
         r"what\s+did\s+i\s+(?:tell|say|mention)\s+(?:you\s+)?about\s+(?:her|lingling|ling)\b",
         # "did ling/she say/mention/ask/talk about..."
         rf"did\s+{ling_pattern}\s+(?:say|mention|ask|talk|text|bring\s+up)",
@@ -1907,11 +1904,11 @@ def is_query_about_ling(user_message: str) -> bool:
         # "what has she been doing/talking about"
         rf"what\s+has\s+{ling_pattern}\s+been\s+(?:doing|talking|saying)",
         # "ling/lingling today/yesterday"
-        rf"\b{ling_pattern}\s+(?:today|yesterday|this\s+week)\b",
+        r"(?:lingling|ling)\s+(?:today|yesterday|this\s+week)\b",
     ]
 
     for pat in query_patterns:
-        if re.search(pat, msg, re.IGNORECASE):
+        if re.match(lead + pat, msg, re.IGNORECASE):
             return True
 
     return False

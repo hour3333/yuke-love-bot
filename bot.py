@@ -694,6 +694,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     chat_id=GIRLFRIEND_USER_ID,
                     user_message=relay_content,
                     system_directive=directive,
+                    # Never deliver the "I had a hiccup" fallback to Ling as Yuke's message.
+                    raise_on_failure=True,
                     # The owner's text is a relay, not a message Ling sent.
                     # Keep it out of Ling's user history and semantic memory.
                     save_to_history=False,
@@ -825,14 +827,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if match_topic and match_topic.group(1).strip() not in ("this", "it", "that", "the last message"):
             topic = match_topic.group(1).strip()
             prompt = f"Write comprehensive, well-structured, clear study notes/solution about: {topic}"
-            async with keep_chat_action(update.effective_message.chat, "upload_document"):
-                content = await generate_companion_response(
-                    chat_id=chat_id,
-                    user_message=prompt,
-                    save_to_history=True,
-                    user_id=user_id,
-                    created_at=created_at,
-                )
+            try:
+                async with keep_chat_action(update.effective_message.chat, "upload_document"):
+                    content = await generate_companion_response(
+                        chat_id=chat_id,
+                        user_message=prompt,
+                        # The internal prompt is not something the user said: keep it out
+                        # of history and memory.
+                        save_to_history=False,
+                        user_id=user_id,
+                        created_at=created_at,
+                        # A fallback "hiccup" reply must not become the PDF's content.
+                        raise_on_failure=True,
+                    )
+            except (DatabaseOperationError, RequestClearedError):
+                raise
+            except Exception as e:
+                logger.error("pdf_content_generation_failed exception_type=%s", type(e).__name__)
+                await update.effective_message.reply_text("oops couldn't write that up right now 😅 try again?")
+                return
             title = topic.title()
         else:
             last_response = None

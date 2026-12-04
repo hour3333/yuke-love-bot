@@ -2160,3 +2160,66 @@ def test_scheduled_generation_skipped_while_ling_unreachable_then_retried(monkey
     bot._ling_unreachable["last_failed_at"] = now - bot.LING_UNREACHABLE_NOTICE_SECONDS - 1
     out = asyncio.run(bot._generate_scheduled_message(MagicMock(), "good morning", chat_id=config.GIRLFRIEND_USER_ID))
     assert out == "good morning ☀️"
+
+
+@pytest.mark.parametrize("text", [
+    "should I call her today",
+    "I'm meeting her today",
+    "what did I buy for her birthday",
+    "what happened at the party with her",
+])
+def test_ordinary_sentences_are_not_treated_as_ling_queries(text):
+    assert ai_service.is_query_about_ling(text) is False
+
+
+def test_relay_never_delivers_the_ai_failure_fallback_to_ling(monkeypatch):
+    import asyncio
+    import bot
+
+    async def _test():
+        update = _mock_update(config.OWNER_USER_ID)
+        update.effective_message.text = "yes"
+        context = MagicMock()
+        context.user_data = {"pending_relay": "miss you"}
+        context.bot.send_message = AsyncMock()
+        generated = AsyncMock(side_effect=RuntimeError("gemini down"))
+        monkeypatch.setattr(bot, "generate_companion_response", generated)
+
+        await bot.handle_message(update, context)
+
+        assert generated.await_args.kwargs["raise_on_failure"] is True
+        context.bot.send_message.assert_not_awaited()
+        replies = [c.args[0] for c in update.effective_message.reply_text.await_args_list]
+        assert not any("sent!" in r for r in replies)
+        assert database.db_load_recent_history(config.GIRLFRIEND_USER_ID) == []
+
+    asyncio.run(_test())
+
+
+def test_pdf_topic_failure_does_not_make_a_pdf_of_the_error(monkeypatch):
+    import asyncio
+    import bot
+
+    async def _test():
+        update = _mock_update(config.GIRLFRIEND_USER_ID)
+        update.effective_message.text = "make a pdf about integrals"
+        context = MagicMock()
+        context.user_data = {}
+        generated = AsyncMock(side_effect=RuntimeError("gemini down"))
+        make_pdf = AsyncMock()
+        monkeypatch.setattr(bot, "generate_companion_response", generated)
+        monkeypatch.setattr(bot, "create_and_send_pdf", make_pdf)
+
+        await bot.handle_message(update, context)
+
+        kwargs = generated.await_args.kwargs
+        assert kwargs["raise_on_failure"] is True and kwargs["save_to_history"] is False
+        make_pdf.assert_not_awaited()
+
+    asyncio.run(_test())
+
+
+def test_ling_prompt_is_honest_about_being_an_ai_and_not_secret():
+    prompt = config.SYSTEM_PROMPT_LINGLING
+    assert "honestly" in prompt
+    assert "Never promise that what she tells you stays secret" in prompt
