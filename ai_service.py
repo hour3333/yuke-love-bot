@@ -9,6 +9,7 @@ import re
 import json
 import time
 import asyncio
+import contextlib
 import logging
 import tempfile
 import urllib.request
@@ -773,6 +774,19 @@ async def embed_and_save_message_async(
 
 
 
+_BRO_ADDRESS_RE = re.compile(
+    r"((?:^|[,!?.]\s*|\b(?:hey|yo|up|thanks|thx|ok|okay|lol|lmao|nah|yeah|yes|no)\s+))bro\b(?!['\"])",
+    re.IGNORECASE,
+)
+_DOUBLE_QUOTED_RE = re.compile(r'("[^"\n]*"|\u201c[^\u201d\n]*\u201d)')
+
+
+def _outside_double_quotes(text: str, transform) -> str:
+    """Apply transform only to the parts of text that are not inside double quotes."""
+    parts = _DOUBLE_QUOTED_RE.split(text)
+    return "".join(part if i % 2 else transform(part) for i, part in enumerate(parts))
+
+
 def validate_and_sanitize_response(reply: str, role: str) -> str:
     """
     Response validation & sanitization guard:
@@ -797,12 +811,16 @@ def validate_and_sanitize_response(reply: str, role: str) -> str:
             clean,
             flags=re.IGNORECASE,
         )
-        clean = re.sub(r"\bprincess\b", "bro", clean, flags=re.IGNORECASE)
 
     elif role in ("lingling", "girlfriend"):
         # If the reply mistakenly starts with a greeting addressing Yuke
         clean = re.sub(r"^(?:hey\s+(?:yuke|bro|lyhour)\b|(?:yuke|bro|lyhour)\s*[,!:])\s*", "Hey Lingling, ", clean, flags=re.IGNORECASE)
-        clean = re.sub(r"\bbro\b", "girl", clean, flags=re.IGNORECASE)
+        # Only "bro" used to address her ("what's up bro!", "lol bro"), not the word
+        # itself, and never inside quoted text such as a drafted message.
+        clean = _outside_double_quotes(
+            clean,
+            lambda part: _BRO_ADDRESS_RE.sub(lambda m: m.group(1) + "girl", part),
+        )
 
     return clean
 
@@ -1256,7 +1274,7 @@ async def analyze_ling_message_holistically(
     structured memory recording, and user profiling into a single intelligent pass.
     Prevents API quota starvation and analyzes messages in full holistic context.
     """
-    global last_distress_alert_time, _quota_exhausted_until
+    global _quota_exhausted_until
 
     if not await _message_is_current(user_id, created_at):
         return
@@ -1269,9 +1287,6 @@ async def analyze_ling_message_holistically(
     ):
         return
 
-    # Check distress cooldown
-    now = time.time()
-    can_alert_distress = (now - last_distress_alert_time) >= DISTRESS_ALERT_COOLDOWN
     try:
         current_fact_hints = await _relevant_current_fact_hints(user_id, ling_message)
     except Exception as exc:
@@ -1296,6 +1311,7 @@ Perform a complete psychological and contextual evaluation across these dimensio
    - implicit_tone: concise description of unspoken feelings or underlying subtext
 2. distress:
    - is_distressed: true if she is crying, sad, overwhelmed, feeling sick, having breakdown, or needs Yuke's comfort; false otherwise
+   - is_crisis: true ONLY if she mentions wanting to die, suicide, hurting herself, or being in danger; false otherwise
    - summary: concise 1-2 sentence explanation of why she is feeling down/what the issue is, or null; do not quote her exact wording
 3. facts: list of NEW concrete personal facts, food/drink preferences, study habits, or personal details (empty list if none)
 4. memories: list of concrete items directly stated:
@@ -1318,7 +1334,7 @@ STRICT GROUNDING: Do not invent facts or assume feelings not expressed.
 Output strictly valid JSON with this exact structure:
 {{
   "emotional_state": {{"score": 4, "label": "happy", "implicit_tone": "excited about finished classes"}},
-  "distress": {{"is_distressed": false, "summary": null}},
+  "distress": {{"is_distressed": false, "is_crisis": false, "summary": null}},
   "facts": [],
   "memories": [],
   "long_term_memories": [],
@@ -1364,23 +1380,11 @@ Output strictly valid JSON with this exact structure:
 
         # 2. Check distress & alert Yuke
         distress = data.get("distress") or {}
-        if distress.get("is_distressed") and can_alert_distress:
+        crisis = distress.get("is_crisis") is True
+        if crisis or distress.get("is_distressed"):
             if not await _message_is_current(user_id, created_at):
                 return
-            last_distress_alert_time = now
-            alert_msg = (
-                "🚨 <b>Heads up Yuke! Ling might need you rn:</b>\n\n"
-                "💡 She may appreciate a private check-in or some support 💕"
-            )
-            try:
-                await bot.send_message(
-                    chat_id=OWNER_USER_ID,
-                    text=alert_msg,
-                    parse_mode="HTML",
-                )
-                logger.info("distress_alert_sent user_id=%s", user_id)
-            except Exception as send_err:
-                logger.warning("distress_alert_failed user_id=%s exception_type=%s", user_id, type(send_err).__name__)
+            await send_distress_alert(bot, crisis=crisis)
 
         # 3. Save everything learned into the single canonical memory store.
         # The canonical layer provides stable keys/entities and safely merges
@@ -1435,14 +1439,48 @@ Output strictly valid JSON with this exact structure:
         )
 
 
+DISTRESS_ALERT_MESSAGE = (
+    "🚨 <b>Heads up Yuke! Ling might need you rn:</b>\n\n"
+    "💡 She may appreciate a private check-in or some support 💕"
+)
+CRISIS_ALERT_MESSAGE = (
+    "🆘 <b>Yuke, please reach Ling right now.</b>\n\n"
+    "Something she just said sounds like she might be thinking about hurting herself "
+    "or could be in danger. Call or go to her if you can. If she is in immediate danger, "
+    "contact local emergency services."
+)
+
+
+async def send_distress_alert(bot: Bot, crisis: bool = False) -> bool:
+    """
+    Privately alert Yuke. Ordinary alerts respect DISTRESS_ALERT_COOLDOWN; crisis
+    alerts always go out. The cooldown starts only once an alert was delivered,
+    so a failed send never silences the next one. Returns True when sent.
+    """
+    global last_distress_alert_time
+    now = time.time()
+    if not crisis and now - last_distress_alert_time < DISTRESS_ALERT_COOLDOWN:
+        return False
+    try:
+        await bot.send_message(
+            chat_id=OWNER_USER_ID,
+            text=CRISIS_ALERT_MESSAGE if crisis else DISTRESS_ALERT_MESSAGE,
+            parse_mode="HTML",
+        )
+    except Exception as exc:
+        logger.warning("distress_alert_failed crisis=%s exception_type=%s", crisis, type(exc).__name__)
+        return False
+    last_distress_alert_time = now
+    logger.info("distress_alert_sent crisis=%s", crisis)
+    return True
+
+
 async def detect_and_report_ling_distress(
     bot: Bot,
     ling_message: str,
     created_at: Optional[float] = None,
 ) -> None:
     """Analyze Ling's message and privately report to Yuke if she is upset, stressed, or struggling."""
-
-    global last_distress_alert_time
 
     if not await _message_is_current(GIRLFRIEND_USER_ID, created_at):
         return
@@ -1458,10 +1496,6 @@ async def detect_and_report_ling_distress(
     ):
         return
 
-    now = time.time()
-    if now - last_distress_alert_time < DISTRESS_ALERT_COOLDOWN:
-        return
-
     eval_prompt = (
         "You are an empathetic emotional analyzer monitoring messages from a university student named Ling.\n"
         "Her boyfriend Yuke built a companion bot for her. Your job is to detect if she is currently experiencing distress, "
@@ -1470,8 +1504,10 @@ async def detect_and_report_ling_distress(
         f'Ling\'s message: "{ling_message}"\n\n'
         "Evaluate carefully. If it is just neutral, casual chatter, answering a question, or normal drama discussion, say NO.\n"
         "Do not quote or reproduce her exact wording in the summary.\n"
+        "CRISIS is YES only if she mentions wanting to die, suicide, hurting herself, or being in danger.\n"
         "Return EXACTLY in this format:\n"
         "DISTRESSED: YES or NO\n"
+        "CRISIS: YES or NO\n"
         "SUMMARY: <A concise 1-2 sentence explanation in English of why she is feeling down/what the issue is, or None>"
     )
 
@@ -1485,18 +1521,10 @@ async def detect_and_report_ling_distress(
         if not await _message_is_current(GIRLFRIEND_USER_ID, created_at):
             return
 
-        if "DISTRESSED: YES" in output.upper():
-            last_distress_alert_time = now
-            alert_msg = (
-                "🚨 <b>Heads up Yuke! Ling might need you rn:</b>\n\n"
-                "💡 She may appreciate a private check-in or some support 💕"
-            )
-            await bot.send_message(
-                chat_id=OWNER_USER_ID,
-                text=alert_msg,
-                parse_mode="HTML",
-            )
-            logger.info("distress_alert_sent")
+        upper = (output or "").upper()
+        crisis = "CRISIS: YES" in upper
+        if crisis or "DISTRESSED: YES" in upper:
+            await send_distress_alert(bot, crisis=crisis)
     except Exception as e:
         logger.error("distress_alert_failed exception_type=%s", type(e).__name__)
 
@@ -2101,26 +2129,52 @@ def clean_pdf_text(text: str) -> str:
     return "".join(ch for ch in text if ord(ch) <= 0xFFFF)
 
 
+FONT_DOWNLOAD_TIMEOUT_SECONDS = 15
+# DejaVuSans.ttf is about 750 KB; anything far outside that is not the font.
+FONT_MIN_BYTES = 100_000
+FONT_MAX_BYTES = 5_000_000
+_TRUETYPE_MAGIC = (b"\x00\x01\x00\x00", b"true", b"OTTO")
+
+
 async def ensure_font() -> bool:
     """
-    Download DejaVuSans font asynchronously if not already cached.
-    FIX: Runs download in asyncio.to_thread to avoid blocking Telegram event loop.
+    Download the DejaVuSans font if it is not cached yet.
+
+    The PDF handler runs under the user's lock, so the download has a hard
+    timeout: a stalled network must not freeze that person's chat. The file is
+    written to a temporary name and only renamed into place once it looks like a
+    complete TrueType font, so an interrupted download is never mistaken for one.
     """
     os.makedirs(FONT_DIR, exist_ok=True)
     if os.path.exists(FONT_FILE):
         return True
 
-    def _download():
+    def _download() -> bool:
+        partial = f"{FONT_FILE}.{os.getpid()}.part"
         try:
             logger.info("Downloading DejaVuSans font...")
-            urllib.request.urlretrieve(FONT_URL, FONT_FILE)
+            with urllib.request.urlopen(FONT_URL, timeout=FONT_DOWNLOAD_TIMEOUT_SECONDS) as resp:
+                data = resp.read(FONT_MAX_BYTES + 1)
+            if not (FONT_MIN_BYTES <= len(data) <= FONT_MAX_BYTES) or data[:4] not in _TRUETYPE_MAGIC:
+                logger.warning("font_download_rejected size_bytes=%s", len(data))
+                return False
+            with open(partial, "wb") as f:
+                f.write(data)
+            os.replace(partial, FONT_FILE)
             logger.info("DejaVuSans font downloaded successfully ✅")
             return True
         except Exception as e:
             logger.warning("font_download_failed exception_type=%s", type(e).__name__)
             return False
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(partial)
 
-    return await asyncio.to_thread(_download)
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_download), timeout=FONT_DOWNLOAD_TIMEOUT_SECONDS + 5)
+    except asyncio.TimeoutError:
+        logger.warning("font_download_failed exception_type=TimeoutError")
+        return False
 
 
 async def create_and_send_pdf(
@@ -2150,6 +2204,10 @@ async def create_and_send_pdf(
             font_ok = True
     except Exception as e:
         logger.warning("font_load_failed exception_type=%s", type(e).__name__)
+        # A damaged cached font would break every later PDF: drop it so the next
+        # request downloads a fresh copy.
+        with contextlib.suppress(OSError):
+            os.unlink(FONT_FILE)
 
     if not font_ok:
         pdf.set_font("Helvetica", size=16)

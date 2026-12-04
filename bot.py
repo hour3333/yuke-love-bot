@@ -9,6 +9,7 @@ Enforces strict user identity based on Telegram user_id.
 """
 
 import re
+import json
 import random
 import time
 import uuid
@@ -66,6 +67,8 @@ from database import (
     db_get_mood_summary,
     db_record_user,
     db_save_message,
+    db_get_state,
+    db_set_state,
 )
 from ai_service import (
     RequestClearedError,
@@ -468,8 +471,26 @@ async def send_daily_affirmation(bot: Bot) -> None:
         logger.error("scheduled_message_failed operation=daily_affirmation exception_type=%s", type(e).__name__)
 
 
-# Pacing state for proactive check-ins (in memory; resets harmlessly on restart).
-_checkin_state: dict = {"next_at": None, "sent_at": []}
+# Pacing state for proactive check-ins. "next_at" is in memory only (a restart
+# just re-rolls the next gap). "sent_at" is also stored in the database, so a
+# restart or deploy cannot reset the "stop after N unanswered" limit; None
+# means "not loaded from the database yet".
+_checkin_state: dict = {"next_at": None, "sent_at": None}
+_CHECKIN_SENT_STATE_KEY = "ling_checkin_sent_at"
+
+
+def _load_checkin_sent_at() -> list[float]:
+    raw = db_get_state(_CHECKIN_SENT_STATE_KEY)
+    try:
+        values = json.loads(raw) if raw else []
+        return [float(t) for t in values]
+    except (TypeError, ValueError):
+        logger.warning("checkin_state_unreadable; starting fresh")
+        return []
+
+
+def _save_checkin_sent_at(sent_at: list[float]) -> None:
+    db_set_state(_CHECKIN_SENT_STATE_KEY, json.dumps(sent_at))
 
 
 def _random_checkin_gap_seconds() -> float:
@@ -520,6 +541,8 @@ async def maybe_send_ling_checkin(bot: Bot, now: float | None = None) -> bool:
             _checkin_state["next_at"] = now + _random_checkin_gap_seconds()
             return False
 
+        if _checkin_state["sent_at"] is None:
+            _checkin_state["sent_at"] = await asyncio.to_thread(_load_checkin_sent_at)
         sent_at = [t for t in _checkin_state["sent_at"] if t > last_user_at]
         _checkin_state["sent_at"] = sent_at
         if len(sent_at) >= CHECKIN_MAX_UNANSWERED:
@@ -548,6 +571,7 @@ async def maybe_send_ling_checkin(bot: Bot, now: float | None = None) -> bool:
         if not await _send_scheduled_to_ling(bot, msg):
             return False
         _checkin_state["sent_at"].append(now)
+        await asyncio.to_thread(_save_checkin_sent_at, list(_checkin_state["sent_at"]))
         logger.info("scheduled_message_sent operation=ling_checkin")
         return True
     except Exception as e:
@@ -1180,15 +1204,10 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 context.bot, role, update.effective_chat.id, user_id, transcript, created_at, message_id
             )
         else:
+            # Without a transcript we don't know what she said. The bot's own reply
+            # is not her words, so it is not used for mood or distress checks.
+            logger.info("voice_transcript_missing user_id=%s analysis=skipped", user_id)
             spawn_background(consolidate_older_conversation(user_id, source_created_at=created_at))
-            if role in ("lingling", "girlfriend"):
-                spawn_background(
-                    detect_and_report_ling_distress(
-                        context.bot,
-                        f"[Voice message from Ling: {response_text}]",
-                        created_at=created_at,
-                    )
-                )
 
     except DatabaseOperationError:
         raise

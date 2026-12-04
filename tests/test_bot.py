@@ -2223,3 +2223,175 @@ def test_ling_prompt_is_honest_about_being_an_ai_and_not_secret():
     prompt = config.SYSTEM_PROMPT_LINGLING
     assert "honestly" in prompt
     assert "Never promise that what she tells you stays secret" in prompt
+
+
+# ──────────────────────────────────────────────
+# Medium review fixes
+# ──────────────────────────────────────────────
+def test_reply_filter_keeps_princess_in_yukes_drafts():
+    reply = 'Try this: "Hey princess, I miss you 💕"'
+    assert ai_service.validate_and_sanitize_response(reply, "yuke") == reply
+
+
+@pytest.mark.parametrize("reply, expected", [
+    ("what's up bro! how was class", "what's up girl! how was class"),
+    ("lol bro that quiz was hard", "lol girl that quiz was hard"),
+    ("ok bro, go sleep", "ok girl, go sleep"),
+    ("the word 'bro' is just slang", "the word 'bro' is just slang"),
+    ('tell him "thanks bro" lol', 'tell him "thanks bro" lol'),
+    ("my brother is a bro-fist expert", "my brother is a bro-fist expert"),
+])
+def test_reply_filter_only_replaces_bro_used_to_address_ling(reply, expected):
+    assert ai_service.validate_and_sanitize_response(reply, "lingling") == expected
+
+
+def test_ling_prompt_has_crisis_rule():
+    prompt = config.SYSTEM_PROMPT_LINGLING
+    assert "IF SHE MIGHT BE IN DANGER" in prompt
+    assert "emergency services" in prompt
+
+
+def test_failed_distress_alert_does_not_start_the_cooldown(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(ai_service, "last_distress_alert_time", 0.0)
+    tg = MagicMock()
+    tg.send_message = AsyncMock(side_effect=[RuntimeError("network"), None])
+
+    assert asyncio.run(ai_service.send_distress_alert(tg)) is False
+    assert ai_service.last_distress_alert_time == 0.0
+    assert asyncio.run(ai_service.send_distress_alert(tg)) is True
+    assert ai_service.last_distress_alert_time > 0
+
+
+def test_crisis_alert_ignores_cooldown_and_is_urgent(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(ai_service, "last_distress_alert_time", time.time())
+    tg = MagicMock()
+    tg.send_message = AsyncMock()
+
+    assert asyncio.run(ai_service.send_distress_alert(tg)) is False  # ordinary: cooled down
+    assert asyncio.run(ai_service.send_distress_alert(tg, crisis=True)) is True
+    assert tg.send_message.await_args.kwargs["text"] == ai_service.CRISIS_ALERT_MESSAGE
+
+
+def test_fallback_detector_sends_crisis_alert(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(ai_service, "last_distress_alert_time", time.time())
+    monkeypatch.setattr(
+        ai_service, "generate_gemini_response",
+        AsyncMock(return_value="DISTRESSED: YES\nCRISIS: YES\nSUMMARY: she may be unsafe"),
+    )
+    tg = MagicMock()
+    tg.send_message = AsyncMock()
+    asyncio.run(ai_service.detect_and_report_ling_distress(tg, "synthetic worrying message text"))
+    assert tg.send_message.await_args.kwargs["text"] == ai_service.CRISIS_ALERT_MESSAGE
+
+
+def test_holistic_analysis_sends_crisis_alert(monkeypatch):
+    import asyncio
+    import json as _json
+
+    monkeypatch.setattr(ai_service, "last_distress_alert_time", time.time())
+    payload = {
+        "emotional_state": {"score": 1, "label": "very_sad", "implicit_tone": "hopeless"},
+        "distress": {"is_distressed": True, "is_crisis": True, "summary": "may be unsafe"},
+        "facts": [], "memories": [], "long_term_memories": [],
+        "profile_updates": {"favorite_things": [], "ongoing_topics": [], "recurring_concerns": []},
+    }
+    monkeypatch.setattr(ai_service, "generate_gemini_response", AsyncMock(return_value=_json.dumps(payload)))
+    tg = MagicMock()
+    tg.send_message = AsyncMock()
+    asyncio.run(ai_service.analyze_ling_message_holistically(
+        "synthetic worrying message text", config.GIRLFRIEND_USER_ID, tg,
+    ))
+    assert tg.send_message.await_args.kwargs["text"] == ai_service.CRISIS_ALERT_MESSAGE
+
+
+class _FakeHTTPResponse:
+    def __init__(self, data):
+        self._data = data
+
+    def read(self, n=-1):
+        return self._data if n < 0 else self._data[:n]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_font_download_rejects_non_font_and_leaves_nothing(monkeypatch, tmp_path):
+    import asyncio
+
+    font = tmp_path / "fonts" / "DejaVuSans.ttf"
+    monkeypatch.setattr(ai_service, "FONT_DIR", str(font.parent))
+    monkeypatch.setattr(ai_service, "FONT_FILE", str(font))
+    monkeypatch.setattr(
+        ai_service.urllib.request, "urlopen",
+        lambda url, timeout: _FakeHTTPResponse(b"<html>rate limited</html>" * 10_000),
+    )
+    assert asyncio.run(ai_service.ensure_font()) is False
+    assert list(font.parent.iterdir()) == []
+
+
+def test_font_download_saves_a_valid_font(monkeypatch, tmp_path):
+    import asyncio
+
+    font = tmp_path / "fonts" / "DejaVuSans.ttf"
+    seen = {}
+    monkeypatch.setattr(ai_service, "FONT_DIR", str(font.parent))
+    monkeypatch.setattr(ai_service, "FONT_FILE", str(font))
+
+    def fake_urlopen(url, timeout):
+        seen["timeout"] = timeout
+        return _FakeHTTPResponse(b"\x00\x01\x00\x00" + b"\x00" * 200_000)
+
+    monkeypatch.setattr(ai_service.urllib.request, "urlopen", fake_urlopen)
+    assert asyncio.run(ai_service.ensure_font()) is True
+    assert font.read_bytes()[:4] == b"\x00\x01\x00\x00"
+    assert seen["timeout"] == ai_service.FONT_DOWNLOAD_TIMEOUT_SECONDS
+    assert [p.name for p in font.parent.iterdir()] == ["DejaVuSans.ttf"]
+
+
+def test_unanswered_checkin_limit_survives_a_restart(monkeypatch):
+    import asyncio
+
+    start = _pp_ts(2026, 12, 10, 10)
+    msgs = [{"role": "user", "text": "hi", "created_at": start - 3 * 3600}]
+    bot, generate, telegram_bot = _setup_checkin(monkeypatch, msgs)
+    bot._checkin_state["sent_at"] = None  # as after a fresh start
+
+    assert asyncio.run(bot.maybe_send_ling_checkin(telegram_bot, now=start)) is True
+    assert asyncio.run(bot.maybe_send_ling_checkin(telegram_bot, now=start + 2 * 3600)) is True
+
+    # Simulate a restart: in-memory state is gone, the database still knows.
+    bot._checkin_state.update({"next_at": None, "sent_at": None})
+    assert asyncio.run(bot.maybe_send_ling_checkin(telegram_bot, now=start + 4 * 3600)) is False
+    assert generate.await_count == 2
+
+
+def test_voice_without_transcript_skips_distress_check_on_bot_reply(monkeypatch):
+    import asyncio
+    import bot
+
+    monkeypatch.setattr(bot, "generate_gemini_response", AsyncMock(return_value="aww that sounds so sad 🥺"))
+    distress = MagicMock()
+    monkeypatch.setattr(bot, "detect_and_report_ling_distress", distress)
+    monkeypatch.setattr(bot, "spawn_background", lambda coro: coro.close())
+
+    update = _mock_update(config.GIRLFRIEND_USER_ID)
+    update.effective_message.message_id = 43
+    update.effective_message.voice = SimpleNamespace(file_id="voice-2", mime_type="audio/ogg", duration=3)
+    tg_file = MagicMock()
+    tg_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"OggS"))
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=tg_file)
+
+    asyncio.run(bot.handle_voice(update, context))
+
+    update.effective_message.reply_text.assert_awaited_once_with("aww that sounds so sad 🥺")
+    distress.assert_not_called()

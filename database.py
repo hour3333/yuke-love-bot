@@ -412,6 +412,17 @@ def init_db() -> None:
                 """
             )
 
+            # 12. Small key/value store for bot state that must survive restarts.
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS bot_state (
+                    state_key TEXT PRIMARY KEY,
+                    state_value TEXT NOT NULL,
+                    updated_at {real_type} NOT NULL
+                );
+                """
+            )
+
             # ── Performance indexes (safe: CREATE INDEX IF NOT EXISTS) ────
             index_stmts = [
                 # messages: most-read queries filter by chat_id + created_at or date_str
@@ -464,6 +475,31 @@ def init_db() -> None:
         raise DatabaseInitializationError("Configured database initialization failed") from None
 
 
+
+
+# ──────────────────────────────────────────────
+# Bot State (small values that must survive restarts)
+# ──────────────────────────────────────────────
+def db_get_state(key: str) -> Optional[str]:
+    """Return a stored bot-state value, or None when it was never set."""
+    row = _run_sql("SELECT state_value FROM bot_state WHERE state_key = %s", (key,), fetch="one")
+    if not row:
+        return None
+    return row[0] if is_postgres() else row["state_value"]
+
+
+def db_set_state(key: str, value: str) -> None:
+    """Insert or replace a bot-state value."""
+    _run_sql(
+        """
+        INSERT INTO bot_state (state_key, state_value, updated_at)
+        VALUES (%s, %s, %s)
+        ON CONFLICT (state_key) DO UPDATE SET
+            state_value = excluded.state_value,
+            updated_at = excluded.updated_at
+        """,
+        (key, value, time.time()),
+    )
 
 
 # ──────────────────────────────────────────────

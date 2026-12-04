@@ -23,4 +23,13 @@ else
     PYTHON="python3"
 fi
 
+# On macOS, keep the Mac from idle-sleeping while the bot runs. A sleeping Mac
+# only wakes for a few seconds every 15+ minutes, so messages would be answered
+# minutes to hours late. caffeinate's hold ends when the bot exits.
+# (-i: no idle sleep; -s: no system sleep while on power. Closing the lid on
+# battery still sleeps the Mac.)
+if [[ "$(uname)" == "Darwin" ]] && command -v caffeinate >/dev/null 2>&1; then
+    exec caffeinate -i -s "$PYTHON" bot.py
+fi
+
 exec "$PYTHON" bot.py

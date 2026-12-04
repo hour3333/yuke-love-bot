@@ -152,7 +152,7 @@ Keep the project in a normal user-owned folder such as `~/Projects/yuke-love-bot
 launchctl print "gui/$(id -u)/com.yuke.lovebot"
 ```
 
-The service reads `.env` through `start.sh`, retries after failures, and writes fresh logs under `logs/`. It runs while this Mac is awake and your user session is logged in.
+The service reads `.env` through `start.sh`, retries after failures, and writes fresh logs under `logs/`. It runs while your user session is logged in. `start.sh` wraps the bot in `caffeinate -i -s`, so the Mac does not idle-sleep while the bot runs (a sleeping Mac only wakes briefly every 15+ minutes, which made replies arrive minutes to hours late). Closing the lid on battery still puts the Mac to sleep; for replies around the clock, keep it plugged in with the lid open, or host the bot on an always-on server.
 
 ---
 
