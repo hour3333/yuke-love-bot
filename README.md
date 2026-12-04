@@ -8,17 +8,19 @@ An intelligent, caring private companion bot created by Yuke specifically for hi
 
 The project has been refactored into a clean, modular, and maintainable architecture:
 
-* **`config.py`**: Centralized configuration, environment variable loading via `python-dotenv`, user IDs, model lists, scheduled dates, and the full "Miu" persona system prompt.
+* **`config.py`**: Centralized configuration, environment variable loading via `python-dotenv`, user IDs, model lists, scheduled dates, and the full "Mini Yuke" persona system prompt.
 * **`database.py`**: Persistent recent messages, canonical long-term facts, daily and progressive summaries, embeddings, and clear markers. Database failures are surfaced; the bot does not silently fall back to RAM-only storage.
 * **`ai_service.py`**: Gemini chat and model fallback, ranked bounded memory retrieval, progressive summarization, multimodal image and voice processing, emotional distress detection, and PDF generation.
-* **`bot.py`**: Telegram application initialization, private-chat and user-ID access checks, command and message handlers, cron scheduler, and health check web server.
+* **`bot.py`**: Telegram application initialization, private-chat and user-ID access checks, message handlers, scheduled jobs, and health check web server.
 * **`tests/test_bot.py`**: Automated unit tests for access control, persistent database behavior, memory clearing, logging, regex patterns, and milestone math.
 
 ### Memory behavior
 
 The bot keeps a configurable rolling window of up to 50 recent turns (30 by default), then builds a separate bounded reference section from relevant durable facts, recent activity, summaries, and semantic-search results. Memory candidates are ranked by semantic similarity, importance/confidence, recency, and entity match. Facts use stable subject keys and person associations; repeated mentions update confidence and mention counts, while explicit corrections preserve the previous value and replace the current one.
 
-After at least 25 messages are old enough to fall outside the recent window, the bot summarizes a chunk of up to 50 older messages. This runs in the background and advances only after a successful summary. Existing messages, embeddings, daily summaries, and legacy facts are retained and remain eligible for retrieval. New canonical fact and progressive-summary tables are created additively by `init_db()`; the bot does not backfill all historic messages into canonical facts.
+After at least 25 messages are old enough to fall outside the recent window, the bot summarizes a chunk of up to 50 older messages. This runs in the background and advances only after a successful summary. Existing messages, unique embeddings, daily summaries, and legacy facts are retained and remain eligible for retrieval. New canonical fact and progressive-summary tables are created additively by `init_db()`; the bot does not backfill all historic messages into canonical facts.
+
+Each Telegram message now has at most one semantic embedding. Startup removes duplicate derived vectors left by older scheduling paths, preserves the original messages, and enforces uniqueness for future writes. Semantic retrieval also filters duplicate message IDs so legacy rows cannot crowd out distinct results.
 
 ---
 
@@ -34,22 +36,19 @@ The bot identifies users strictly by their immutable Telegram `user_id` (`update
 
 ---
 
-## 📋 Commands by Role
+## 💬 How to Use (no slash commands)
 
-| Command | Allowed Role | Description |
+The bot has no slash commands; everything works by chatting normally.
+
+| Who | Say something like | What happens |
 | :--- | :--- | :--- |
-| `/myid` | Everyone in a private DM | Shows your Telegram `user_id` and detected role for setup/debugging |
-| `/start` | Owner / Girlfriend | Tailored greeting dashboard matching your user role |
-| `/help` | Owner / Girlfriend | Role-appropriate command list |
-| `/report` or `/ling` | Owner only | Yuke gets an intelligent emotional status & mood summary of Ling |
-| `/callyuke` | Girlfriend only | Ling notifies Yuke that she wants him to call her |
-| `/miss` | Owner / Girlfriend | Sends "I miss you" to the other partner |
-| `/pdf` | Owner / Girlfriend | Exports recent chat notes, solutions, or explanations as a styled PDF |
-| `/yuke` | Owner / Girlfriend | Reminds Ling how much Yuke loves and values her |
-| `/cheer` | Owner / Girlfriend | Comforting words and encouragement when feeling down or stressed |
-| `/memory` | Owner / Girlfriend | Revisits special memories from their relationship |
-| `/website` | Owner / Girlfriend | Link to their custom 1-Year Anniversary website |
-| `/clear` | Owner / Girlfriend | Hides earlier messages, memories, summaries, profiles, moods, and embeddings from future retrieval; old database rows are retained |
+| Ling | anything | Mini Yuke replies as a caring friend, asks about her day, and remembers what she shares |
+| Ling | "tell him I miss him" | Asks "want me to send this to Yuke?" and sends it on "yes" |
+| Yuke | "tell Ling good luck today" | Asks for confirmation, then delivers it to Ling in Mini Yuke's voice |
+| Yuke | "how's Ling?", "is she okay?", "what did Ling say about her exam?" | A grounded update built from her recent chats and memories |
+| Both | "make a pdf of this" / "make a pdf about integrals" | Sends the last answer, or new notes on the topic, as a PDF |
+
+Scheduled messages for Ling: good morning (7:00), daily affirmation (12:00), check-ins every 1–2 hours (9:00–22:00, paused after 2 unanswered), good night (23:30). Yuke gets a weekly mood report on Sundays at 21:00. All times are Phnom Penh.
 
 ---
 
@@ -72,7 +71,7 @@ python3 -m venv venv
 source venv/bin/activate
 
 # Install dependencies
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
 
 ### 3. Configure Environment Variables
@@ -87,13 +86,16 @@ Edit `.env`:
 ```env
 TELEGRAM_BOT_TOKEN="your_telegram_bot_token"
 GEMINI_API_KEY="your_gemini_api_key"
+GEMINI_MODEL="gemini-3.8-flash"
 # Optional: omit this to use local SQLite, or set a real PostgreSQL URL.
 # DATABASE_URL="postgresql://user:pass@host/db?sslmode=require"
 PORT=10000
-LOCAL_RUN=true
+DROP_PENDING_UPDATES=false
 ```
 
 `DATABASE_URL` is optional for local development. Without it, the bot stores data persistently in `data/bot_memory.db` using SQLite. PostgreSQL is recommended for production. Set `SQLITE_DB_PATH` only when you need to place the SQLite file elsewhere.
+
+The default AI model is Gemini 3.8 Flash, with other supported models as fallbacks. Gemini 4 Argon (`gemini-4-argon`) is supported when `GEMINI_MODEL` is set to that ID, but it requires a paid Gemini API project; it has no free-tier quota. The current `google-genai` dependency supports Argon and its latest continuation behavior. If Telegram polling returns a conflict, check that only one running service is polling with this bot token. `/status` reports recent conflicts to the owner. Pending Telegram updates are preserved at startup by default; set `DROP_PENDING_UPDATES=true` only when you intentionally want to discard them.
 
 `OWNER_USER_ID` and `GIRLFRIEND_USER_ID` optionally override the existing numeric Telegram ID defaults. Use Telegram numeric IDs; usernames and display names do not grant access.
 
@@ -117,9 +119,13 @@ Private-history, memory, report, and AI conversation features are available only
 
 Conversation text, relevant retrieved history and stored facts, and submitted photos or voice messages are sent to Google Gemini when needed for replies, memory extraction or correction, summaries, or embeddings. Only send content that is appropriate for processing by that service; this project does not control or make claims about Google's data retention.
 
+Voice messages are transcribed by Gemini while it writes the reply. The transcript (not the audio) is saved as that turn's message, so it is remembered, searched, and analyzed for facts, mood, and distress the same way as typed text. Clearing memory hides transcripts like any other message.
+
+Scheduled messages (greetings, affirmations, anniversaries, birthdays, and the weekly report) retry up to three times if Gemini fails. If every attempt fails, the message is skipped and the owner gets a short private notice instead of the partner receiving an error reply. A job that was due while the computer was asleep still runs if it is less than an hour late.
+
 When distress detection triggers, the bot privately sends the configured owner a generic check-in alert. The alert contains neither the original message nor a model-generated summary.
 
-The added SQLite tables are created automatically without altering or deleting existing records. The current local SQLite file was backed up before this change. Before deploying to PostgreSQL, take a provider snapshot or database backup; deployment startup will create the new tables. `/clear` hides pre-clear canonical facts, summaries, embeddings, and message records from future context while retaining their rows.
+The added SQLite tables are created automatically without altering or deleting existing records. The current local SQLite file was backed up before this change. Before deploying to PostgreSQL, take a provider snapshot or database backup; deployment startup will create the new tables. A memory clear (`database.db_clear_user_history`) hides pre-clear canonical facts, summaries, embeddings, and message records from future context while retaining their rows.
 
 ### 4. Run Automated Tests
 
@@ -137,15 +143,40 @@ python bot.py
 ./start.sh
 ```
 
+### Keep the bot running on macOS
+
+Keep the project in a normal user-owned folder such as `~/Projects/yuke-love-bot`; macOS may deny background LaunchAgents access to protected folders such as Desktop. To start the bot when you log in and have macOS restart it after a crash, install the LaunchAgent from the project folder:
+
+```bash
+./launchd/install.sh
+launchctl print "gui/$(id -u)/com.yuke.lovebot"
+```
+
+The service reads `.env` through `start.sh`, retries after failures, and writes fresh logs under `logs/`. It runs while this Mac is awake and your user session is logged in.
+
+---
+
+## 🖥️ Deployment (this Mac, launchd)
+
+The live bot runs as the launchd service `com.yuke.lovebot` from `~/projects/yuke-love-bot`, which is a git checkout of this repo with its own `.env`, `venv/`, `data/` (the live database) and `logs/`. Never edit code there. Commit here, then run:
+
+```bash
+scripts/deploy_local.sh
+```
+
+It checks out this repo's committed `HEAD` in the live folder, runs the tests with the live venv, and restarts the service. If the tests fail it restores the previous version and leaves the running bot alone. `.env`, `venv/`, `data/` and `logs/` are never touched.
+
+Only run one copy of the bot per Telegram token: if the Render service below is also running, both poll Telegram (conflicts) and both send the scheduled messages.
+
 ---
 
 ## 🚀 Deployment (Render Free Web Service)
 
-This repository includes a built-in lightweight health check web server on `PORT` (`/` and `/healthz`) so that it can run on Render's Web Service tier without sleeping or failing health checks.
+This repository includes a health check web server on `PORT` (`/` and `/healthz`) and a readiness endpoint at `/readyz` that reports whether Telegram polling is running without a recent conflict. Render's free web services sleep after 15 minutes without inbound traffic; Telegram polling does not count as inbound traffic. The bot can pause until an HTTP request wakes the service. Free services also have an ephemeral filesystem, so SQLite data can be lost on spin-down, restart, or redeploy. Use PostgreSQL through `DATABASE_URL` if chat history must survive those events.
 
 - **Build Command**: `pip install -r requirements.txt`
 - **Start Command**: `python bot.py`
-- Set environment variables in the Render Dashboard (`TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`, `DATABASE_URL`).
+- Set `TELEGRAM_BOT_TOKEN` and `GEMINI_API_KEY` in the Render Dashboard. `DATABASE_URL` is optional; set it to use PostgreSQL for persistent chat history.
 
 For production, configure PostgreSQL through `DATABASE_URL`. If using SQLite in Docker, mount persistent storage at `/app/data`; container-local storage can be lost when a container is replaced.
 

@@ -16,6 +16,7 @@ Performance notes:
 import os
 import time
 import json
+import threading
 import math
 import re
 import sqlite3
@@ -29,7 +30,7 @@ import psycopg2
 import psycopg2.extras
 import psycopg2.pool
 
-from config import DATABASE_URL, SQLITE_DB_PATH, SEMANTIC_SEARCH_CANDIDATE_LIMIT, get_cambodia_date
+from config import DATABASE_URL, DB_SSLMODE, SQLITE_DB_PATH, SEMANTIC_SEARCH_CANDIDATE_LIMIT, get_cambodia_date
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,9 @@ _USE_POSTGRES: bool = bool(DATABASE_URL and DATABASE_URL.strip())
 
 # ── PostgreSQL connection pool (lazy-initialised in init_db) ──────────────
 _pg_pool: Optional[psycopg2.pool.ThreadedConnectionPool] = None
+_PG_MAX_CONN = 10
+# getconn() raises immediately when the pool is exhausted; this makes threads wait instead.
+_pg_sema = threading.BoundedSemaphore(_PG_MAX_CONN)
 
 # ── Fast in-memory caches (instant 0ms reads) ─────────────────────────────
 _facts_cache: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
@@ -98,7 +102,7 @@ def _db_connection():
     if _USE_POSTGRES:
         if _pg_pool is None:
             # Pool not yet created (rare: init_db() wasn't called yet)
-            conn = psycopg2.connect(DATABASE_URL, sslmode="require", connect_timeout=5)
+            conn = psycopg2.connect(DATABASE_URL, sslmode=DB_SSLMODE, connect_timeout=5)
             try:
                 yield conn
                 conn.commit()
@@ -110,16 +114,21 @@ def _db_connection():
                 with contextlib.suppress(Exception):
                     conn.close()
         else:
-            conn = _pg_pool.getconn()
+            if not _pg_sema.acquire(timeout=30):
+                raise RuntimeError("Timed out waiting for a database connection")
             try:
-                yield conn
-                conn.commit()
-            except Exception:
-                with contextlib.suppress(Exception):
-                    conn.rollback()
-                raise
+                conn = _pg_pool.getconn()
+                try:
+                    yield conn
+                    conn.commit()
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        conn.rollback()
+                    raise
+                finally:
+                    _pg_pool.putconn(conn)
             finally:
-                _pg_pool.putconn(conn)
+                _pg_sema.release()
     else:
         conn = _get_sqlite_conn()
         try:
@@ -190,9 +199,9 @@ def init_db() -> None:
         try:
             _pg_pool = psycopg2.pool.ThreadedConnectionPool(
                 minconn=2,
-                maxconn=5,
+                maxconn=_PG_MAX_CONN,
                 dsn=DATABASE_URL,
-                sslmode="require",
+                sslmode=DB_SSLMODE,
                 connect_timeout=5,
             )
             logger.info("🔌 PostgreSQL connection pool created (2–5 connections)")
@@ -324,6 +333,41 @@ def init_db() -> None:
                 """
             )
 
+            # 9b. Reminders (Yuke-scheduled notifications for Ling)
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS reminders (
+                    id TEXT PRIMARY KEY,
+                    text TEXT NOT NULL,
+                    remind_at {real_type} NOT NULL,
+                    sent INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
+
+            # Keep one semantic vector per Telegram message. Older versions
+            # scheduled the same embedding from multiple paths, so compact only
+            # duplicate derived vectors; original conversation rows are untouched.
+            cur.execute(
+                """
+                DELETE FROM message_embeddings
+                WHERE message_id IS NOT NULL
+                  AND id NOT IN (
+                      SELECT MAX(id)
+                      FROM message_embeddings
+                      WHERE message_id IS NOT NULL
+                      GROUP BY user_id, message_id
+                  );
+                """
+            )
+            cur.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_message_embeddings_user_message
+                ON message_embeddings (user_id, message_id)
+                WHERE message_id IS NOT NULL;
+                """
+            )
+
             # 10. Canonical long-term facts. This is additive so existing history
             # and legacy memory tables remain available during rollout.
             cur.execute(
@@ -414,6 +458,7 @@ def init_db() -> None:
 
         backend_name = "PostgreSQL" if _USE_POSTGRES else "SQLite"
         logger.info(f"Database initialized successfully with {backend_name} ✅")
+        db_prune_old_embeddings()
     except Exception as e:
         logger.error("database_initialization_failed exception_type=%s", type(e).__name__)
         raise DatabaseInitializationError("Configured database initialization failed") from None
@@ -797,8 +842,13 @@ def db_save_long_term_memory(
     explicit_correction: bool = False,
     source_message_id: Optional[int] = None,
     created_at: Optional[float] = None,
+    if_absent: bool = False,
 ) -> bool:
-    """Upsert a canonical fact, merging repeats and retaining explicit corrections."""
+    """Upsert a canonical fact, merging repeats and retaining explicit corrections.
+
+    With if_absent=True an existing (user, entity, key) row is left untouched,
+    which makes one-time copies from the legacy tables safe to re-run.
+    """
     clean_content = " ".join((content or "").split())[:1000]
     clean_entity = (entity_key or f"user:{user_id}").strip().lower()[:100]
     clean_category = re.sub(r"[^a-z0-9_-]+", "_", (category or "general").strip().lower())[:60]
@@ -846,6 +896,8 @@ def db_save_long_term_memory(
             source_message_id = COALESCE(excluded.source_message_id, long_term_memories.source_message_id)
         WHERE long_term_memories.updated_at <= excluded.updated_at
     """
+    if if_absent:
+        query = query.split("ON CONFLICT", 1)[0] + "ON CONFLICT (user_id, entity_key, fact_key) DO NOTHING"
     result = _run_sql(
         query,
         (
@@ -1247,15 +1299,57 @@ def db_save_embedding(
     query = """
         INSERT INTO message_embeddings (user_id, message_id, text, vector, created_at)
         VALUES (%s, %s, %s, %s, %s)
+        ON CONFLICT (user_id, message_id) WHERE message_id IS NOT NULL
+        DO UPDATE SET
+            text = excluded.text,
+            vector = excluded.vector,
+            created_at = excluded.created_at
     """
     _run_sql(query, (user_id, message_id, text, vec_json, now))
-    _in_memory_embeddings[user_id].append({
+    cache = _in_memory_embeddings[user_id]
+    if message_id is not None:
+        cache[:] = [item for item in cache if item.get("message_id") != message_id]
+    cache.append({
         "user_id": user_id,
         "message_id": message_id,
         "text": text,
         "vector": vector,
         "created_at": now,
     })
+
+
+def db_prune_old_embeddings(days: int = 90) -> None:
+    """Delete embeddings older than `days` to keep the table and scans small."""
+    try:
+        _run_sql("DELETE FROM message_embeddings WHERE created_at < %s", (time.time() - days * 86400,))
+    except DatabaseOperationError:
+        pass
+
+
+def db_add_reminder(reminder_id: str, text: str, remind_at: float) -> bool:
+    """Persist a reminder. Returns False if the DB write failed."""
+    try:
+        _run_sql(
+            "INSERT INTO reminders (id, text, remind_at, sent) VALUES (%s, %s, %s, 0)",
+            (reminder_id, text, remind_at),
+        )
+        return True
+    except DatabaseOperationError:
+        return False
+
+
+def db_get_pending_reminders() -> List[Dict[str, Any]]:
+    """Return reminders that have not been delivered yet."""
+    rows = _run_sql("SELECT id, text, remind_at FROM reminders WHERE sent = 0", fetch="all") or []
+    return [
+        {"id": r["id"], "text": r["text"], "remind_at": r["remind_at"]} if isinstance(r, dict)
+        else {"id": r[0], "text": r[1], "remind_at": r[2]}
+        for r in rows
+    ]
+
+
+def db_mark_reminder_sent(reminder_id: str) -> None:
+    _run_sql("UPDATE reminders SET sent = 1 WHERE id = %s", (reminder_id,))
 
 
 def db_get_embeddings_for_user(
@@ -1308,6 +1402,9 @@ def db_search_similar_messages(
     Find top-k most semantically similar messages/memories for a user
     using cosine similarity on vector embeddings.
     """
+    safe_top_k = max(0, int(top_k))
+    if safe_top_k == 0:
+        return []
     embeddings = db_get_embeddings_for_user(user_id, limit=SEMANTIC_SEARCH_CANDIDATE_LIMIT)
     if not embeddings:
         return []
@@ -1320,9 +1417,23 @@ def db_search_similar_messages(
             if score >= threshold:
                 scored.append((score, item))
 
-    # Sort descending by similarity score
+    # Sort descending by similarity score, then keep one result per source
+    # message so legacy duplicate embeddings cannot crowd out distinct memories.
     scored.sort(key=lambda x: x[0], reverse=True)
-    return [
-        {"score": score, "text": item["text"], "created_at": item["created_at"], "message_id": item.get("message_id")}
-        for score, item in scored[:top_k]
-    ]
+    results = []
+    seen_message_ids = set()
+    for score, item in scored:
+        message_id = item.get("message_id")
+        if message_id is not None:
+            if message_id in seen_message_ids:
+                continue
+            seen_message_ids.add(message_id)
+        results.append({
+            "score": score,
+            "text": item["text"],
+            "created_at": item["created_at"],
+            "message_id": message_id,
+        })
+        if len(results) >= safe_top_k:
+            break
+    return results

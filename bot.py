@@ -9,17 +9,20 @@ Enforces strict user identity based on Telegram user_id.
 """
 
 import re
+import random
 import time
+import uuid
 import asyncio
 import logging
-from datetime import date
+from contextlib import asynccontextmanager, suppress
+from datetime import date, datetime, timedelta
 from functools import wraps
 from html import escape
 
 from telegram import Update, Bot
+from telegram.error import Conflict, Forbidden
 from telegram.ext import (
     ApplicationBuilder,
-    CommandHandler,
     MessageHandler,
     filters,
     ContextTypes,
@@ -31,16 +34,23 @@ from google.genai import types
 from config import (
     TELEGRAM_BOT_TOKEN,
     GEMINI_API_KEY,
+    DROP_PENDING_UPDATES,
     PORT,
     TIMEZONE,
+    CHECKIN_START_HOUR,
+    CHECKIN_END_HOUR,
+    CHECKIN_MIN_GAP_MINUTES,
+    CHECKIN_MAX_GAP_MINUTES,
+    CHECKIN_RECENT_ACTIVITY_MINUTES,
+    CHECKIN_MAX_UNANSWERED,
+    CHECKIN_POLL_MINUTES,
+    LING_PERIOD_CARE_HINT,
+    is_ling_period_window,
     OWNER_USER_ID,
     GIRLFRIEND_USER_ID,
     AUTHORIZED_USER_IDS,
     get_user_role,
     get_system_prompt_for_role,
-    RELATIONSHIP_START_YEAR,
-    RELATIONSHIP_START_MONTH,
-    RELATIONSHIP_START_DAY,
     PDF_PATTERNS,
     HOW_IS_LING_PATTERNS,
     RELAY_TO_LING_PATTERNS,
@@ -50,9 +60,9 @@ from database import (
     DatabaseOperationError,
     DatabaseInitializationError,
     init_db,
-    db_clear_user_history,
     db_get_cleared_at,
-    db_get_facts,
+    db_get_recent_messages_with_dates,
+    db_get_long_term_memories,
     db_get_mood_summary,
     db_record_user,
     db_save_message,
@@ -60,22 +70,20 @@ from database import (
 from ai_service import (
     RequestClearedError,
     get_chat_history_async,
-    build_memory_context,
     invalidate_chat_history,
     generate_gemini_response,
     generate_companion_response,
     validate_and_sanitize_response,
     detect_and_report_ling_distress,
     extract_and_save_facts,
-    extract_mood_from_message,
     create_and_send_pdf,
-    analyze_and_store_ling_memory,
     is_query_about_ling,
     answer_yuke_query_about_ling,
     analyze_ling_message_holistically,
     consolidate_older_conversation,
+    migrate_legacy_memories,
     embed_and_save_message_async,
-    _user_last_msg_time,
+    spawn_background,
     _RATE_LIMIT_WINDOW,
 )
 
@@ -91,6 +99,10 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
+_PROCESS_STARTED_AT = time.monotonic()
+_LAST_TELEGRAM_CONFLICT_AT = None
+_LAST_TELEGRAM_CONFLICT_LOG_AT = 0.0
+_POLLING_CONFLICT_GRACE_SECONDS = 120.0
 
 
 # ──────────────────────────────────────────────
@@ -126,16 +138,33 @@ async def _reply_privacy_denial(update: Update) -> None:
         logger.warning("privacy_denial_reply_failed exception_type=%s", type(exc).__name__)
 
 
+# Updates are processed concurrently (see ApplicationBuilder.concurrent_updates),
+# so one slow AI reply for one person never blocks the other person's chat.
+# This per-user lock keeps each person's own messages in order.
+# Only authorized users reach it, so the dict stays tiny.
+_user_update_locks: dict[int, asyncio.Lock] = {}
+
+
+def user_update_lock(user_id: int) -> asyncio.Lock:
+    """Return the lock that serializes one user's updates and history writes."""
+    lock = _user_update_locks.get(user_id)
+    if lock is None:
+        lock = _user_update_locks[user_id] = asyncio.Lock()
+    return lock
+
+
 def private_authorized_only(handler):
     """
     Require both an authorized Telegram user ID and a private chat.
+    Runs the handler under that user's lock so their updates stay in order.
     """
     @wraps(handler)
     async def wrapped(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not can_access_private_data(update):
             await _reply_privacy_denial(update)
             return
-        await handler(update, context)
+        async with user_update_lock(update.effective_user.id):
+            await handler(update, context)
 
     return wrapped
 
@@ -146,53 +175,198 @@ async def reject_non_private_chat(update: Update, context: ContextTypes.DEFAULT_
 
 
 # ──────────────────────────────────────────────
+# Telegram Delivery Helpers
+# ──────────────────────────────────────────────
+# Telegram rejects text over 4096 UTF-16 code units; keep some headroom.
+TELEGRAM_TEXT_LIMIT = 4000
+# Telegram shows a chat action for about 5 seconds, so refresh it a little sooner.
+_CHAT_ACTION_REFRESH_SECONDS = 4.0
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def split_for_telegram(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> list[str]:
+    """Split text into Telegram-sized chunks, preferring paragraph, line, then word breaks."""
+    remaining = (text or "").strip()
+    chunks: list[str] = []
+    while _utf16_len(remaining) > limit:
+        # Longest prefix that fits, measured the way Telegram counts length.
+        lo, hi = 1, len(remaining)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _utf16_len(remaining[:mid]) <= limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        window = remaining[:lo]
+        cut = lo
+        for separator in ("\n\n", "\n", " "):
+            index = window.rfind(separator)
+            if index > lo // 2:  # avoid leaving a tiny fragment behind
+                cut = index
+                break
+        chunks.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip()
+    if remaining or not chunks:
+        chunks.append(remaining)
+    return chunks
+
+
+async def reply_text_in_chunks(message, text: str) -> None:
+    """Reply with plain text, splitting it if it exceeds Telegram's message limit."""
+    for chunk in split_for_telegram(text):
+        await message.reply_text(chunk)
+
+
+async def send_text_in_chunks(bot: Bot, chat_id: int, text: str) -> None:
+    """Send plain text, splitting it if it exceeds Telegram's message limit."""
+    for chunk in split_for_telegram(text):
+        await bot.send_message(chat_id=chat_id, text=chunk)
+
+
+# Telegram answers 403 Forbidden when Ling has blocked the bot, deleted the chat,
+# or never pressed Start. Only she can fix that, so remember it, tell Yuke clearly
+# (at most every few hours), and skip check-ins until she talks to the bot again.
+LING_UNREACHABLE_MESSAGE = (
+    "I can't message Ling right now 😕 Telegram says she has blocked me, deleted our chat, "
+    "or hasn't started me yet. Ask her to open the bot and tap Start (or Unblock), then try again."
+)
+LING_UNREACHABLE_NOTICE_SECONDS = 6 * 3600
+_ling_unreachable: dict = {"since": None, "last_failed_at": 0.0, "notified_at": 0.0}
+
+
+def _mark_ling_unreachable(exc: Exception) -> None:
+    now = time.time()
+    if _ling_unreachable["since"] is None:
+        _ling_unreachable["since"] = now
+    _ling_unreachable["last_failed_at"] = now
+    # Telegram's description (e.g. "bot was blocked by the user") holds no chat content.
+    logger.warning("ling_unreachable telegram_error=%s", str(exc)[:200])
+
+
+def _mark_ling_reachable() -> None:
+    _ling_unreachable["since"] = None
+
+
+def ling_is_unreachable() -> bool:
+    return _ling_unreachable["since"] is not None
+
+
+def _skip_scheduled_for_unreachable_ling(now: float | None = None) -> bool:
+    """While Telegram refuses delivery, skip scheduled messages (no AI call, nothing saved);
+    try again once the retry window has passed."""
+    now = time.time() if now is None else now
+    return ling_is_unreachable() and now - _ling_unreachable.get("last_failed_at", 0.0) < LING_UNREACHABLE_NOTICE_SECONDS
+
+
+async def _send_scheduled_to_ling(bot: Bot, text: str) -> bool:
+    """Send a scheduled message to Ling; on 403 mark her unreachable and tell Yuke. True if sent."""
+    try:
+        await send_text_in_chunks(bot, GIRLFRIEND_USER_ID, text)
+    except Forbidden as exc:
+        _mark_ling_unreachable(exc)
+        await _notify_owner_ling_unreachable(bot)
+        return False
+    _mark_ling_reachable()
+    return True
+
+
+async def _notify_owner_ling_unreachable(bot: Bot) -> None:
+    """Tell Yuke why scheduled messages are not reaching Ling, at most every few hours."""
+    now = time.time()
+    if now - _ling_unreachable["notified_at"] < LING_UNREACHABLE_NOTICE_SECONDS:
+        return
+    _ling_unreachable["notified_at"] = now
+    try:
+        await bot.send_message(chat_id=OWNER_USER_ID, text=LING_UNREACHABLE_MESSAGE)
+    except Exception as exc:
+        logger.warning("ling_unreachable_notice_failed exception_type=%s", type(exc).__name__)
+
+
+@asynccontextmanager
+async def keep_chat_action(chat, action: str = "typing"):
+    """Show a chat action (e.g. "typing…") and keep it visible until the block finishes."""
+
+    async def _send() -> None:
+        try:
+            await chat.send_action(action)
+        except Exception as exc:
+            logger.debug("chat_action_failed action=%s exception_type=%s", action, type(exc).__name__)
+
+    async def _refresh() -> None:
+        while True:
+            await asyncio.sleep(_CHAT_ACTION_REFRESH_SECONDS)
+            await _send()
+
+    await _send()
+    refresher = asyncio.create_task(_refresh())
+    try:
+        yield
+    finally:
+        refresher.cancel()
+        with suppress(asyncio.CancelledError):
+            await refresher
+
+
+# ──────────────────────────────────────────────
 # Setup & Identity Inspection Command
 # (Open to all so owner/girlfriend can find their ID during setup)
 # ──────────────────────────────────────────────
-async def whoami_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show the user's Telegram user ID and detected role for setup/debugging."""
-    user = update.effective_user
-    if not user or not update.effective_message:
-        return
-
-    user_id = user.id
-    role = get_user_role(user_id)
-    response = (
-        f"Your Telegram ID: {user_id}\n"
-        f"Detected role: {role.upper()}"
-    )
-    await update.effective_message.reply_text(response)
-
-
-async def my_id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show detailed Telegram user ID and detected role."""
-    user = update.effective_user
-    if not user or not update.effective_message:
-        return
-
-    user_id = user.id
-    role = get_user_role(user_id)
-
-    response = (
-        f"🆔 <b>Your Telegram User ID:</b> <code>{user_id}</code>\n"
-        f"👤 <b>Detected Role:</b> <code>{role.upper()}</code>\n\n"
-    )
-    if role in ("yuke", "owner"):
-        response += "👑 You are recognized as <b>Yuke</b> (Owner)."
-    elif role in ("lingling", "girlfriend"):
-        response += "👑 You are recognized as <b>Lingling</b> (Girlfriend)."
-    else:
-        response += "🔒 You are currently <b>unrecognized</b> (unknown user).\nTo gain access, configure your User ID in the bot environment."
-
-    await update.effective_message.reply_text(response, parse_mode="HTML")
-
-
 # ──────────────────────────────────────────────
 # Scheduled Jobs & Milestone Checkers
 # ──────────────────────────────────────────────
 async def _ling_clear_cutoff_matches(expected_cutoff: float) -> bool:
     """Check that Ling's memory has not been cleared since a task began."""
     return await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID) == expected_cutoff
+
+
+SCHEDULED_GENERATION_ATTEMPTS = 3
+SCHEDULED_RETRY_DELAY_SECONDS = 60.0
+# If the machine was asleep or busy at a job's scheduled time, still run it
+# when it is at most this late (APScheduler's default is only 1 second).
+SCHEDULER_MISFIRE_GRACE_SECONDS = 3600
+
+
+async def _generate_scheduled_message(bot: Bot, description: str, **kwargs) -> str | None:
+    """
+    Generate a scheduled message, retrying transient AI failures.
+
+    Unprompted messages must never be the "I had a hiccup" fallback text, so
+    after the final failed attempt this returns None and privately tells the
+    owner the message was skipped.
+    """
+    if kwargs.get("chat_id") == GIRLFRIEND_USER_ID and _skip_scheduled_for_unreachable_ling():
+        logger.info("scheduled_message_skipped description=%s reason=ling_unreachable", description)
+        return None
+    for attempt in range(1, SCHEDULED_GENERATION_ATTEMPTS + 1):
+        try:
+            return await generate_companion_response(raise_on_failure=True, **kwargs)
+        except (DatabaseOperationError, RequestClearedError):
+            raise
+        except Exception as exc:
+            logger.warning(
+                "scheduled_generation_attempt_failed description=%s attempt=%s exception_type=%s",
+                description,
+                attempt,
+                type(exc).__name__,
+            )
+            if attempt < SCHEDULED_GENERATION_ATTEMPTS:
+                await asyncio.sleep(SCHEDULED_RETRY_DELAY_SECONDS * attempt)
+
+    logger.error("scheduled_message_skipped description=%s reason=ai_unavailable", description)
+    try:
+        await bot.send_message(
+            chat_id=OWNER_USER_ID,
+            text=(
+                f"⚠️ I skipped today's {description} because the AI service kept failing "
+                f"after {SCHEDULED_GENERATION_ATTEMPTS} tries."
+            ),
+        )
+    except Exception as exc:
+        logger.warning("scheduled_skip_notice_failed exception_type=%s", type(exc).__name__)
+    return None
 
 
 async def send_good_morning(bot: Bot) -> None:
@@ -206,18 +380,22 @@ async def send_good_morning(bot: Bot) -> None:
             "wishing her an awesome day, reminding her to eat breakfast, and that Yuke is cheering for her! "
             "Keep it warm, upbeat, and concise."
         )
-        msg = await generate_companion_response(
+        msg = await _generate_scheduled_message(
+            bot,
+            "good morning message for Ling",
             chat_id=GIRLFRIEND_USER_ID,
-            user_message="Good morning!",
+            # Empty: Ling did not send anything, so nothing is saved as her message.
+            user_message="",
             system_directive=directive,
             save_to_history=True,
             user_id=GIRLFRIEND_USER_ID,
             created_at=time.time(),
             clear_cutoffs={GIRLFRIEND_USER_ID: clear_cutoff},
         )
-        if not await _ling_clear_cutoff_matches(clear_cutoff):
+        if msg is None or not await _ling_clear_cutoff_matches(clear_cutoff):
             return
-        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
+        if not await _send_scheduled_to_ling(bot, msg):
+            return
         logger.info("Good morning companion message sent! 🌅")
     except Exception as e:
         logger.error("scheduled_message_failed operation=good_morning exception_type=%s", type(e).__name__)
@@ -233,18 +411,22 @@ async def send_good_night(bot: Bot) -> None:
             "Make sure she feels safe, relaxed, and not lonely. Remind her that Yuke loves her "
             "so much and is probably dreaming of her. Wish her sweet dreams."
         )
-        msg = await generate_companion_response(
+        msg = await _generate_scheduled_message(
+            bot,
+            "good night message for Ling",
             chat_id=GIRLFRIEND_USER_ID,
-            user_message="Good night!",
+            # Empty: Ling did not send anything, so nothing is saved as her message.
+            user_message="",
             system_directive=directive,
             save_to_history=True,
             user_id=GIRLFRIEND_USER_ID,
             created_at=time.time(),
             clear_cutoffs={GIRLFRIEND_USER_ID: clear_cutoff},
         )
-        if not await _ling_clear_cutoff_matches(clear_cutoff):
+        if msg is None or not await _ling_clear_cutoff_matches(clear_cutoff):
             return
-        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
+        if not await _send_scheduled_to_ling(bot, msg):
+            return
         logger.info("Good night companion message sent! 🌙")
     except Exception as e:
         logger.error("scheduled_message_failed operation=good_night exception_type=%s", type(e).__name__)
@@ -255,7 +437,8 @@ async def send_daily_affirmation(bot: Bot) -> None:
     logger.info("Sending daily affirmation to Ling...")
     try:
         clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
-        facts = await asyncio.to_thread(db_get_facts, GIRLFRIEND_USER_ID, limit=10)
+        memories = await asyncio.to_thread(db_get_long_term_memories, GIRLFRIEND_USER_ID, limit=10)
+        facts = [str(m.get("content") or "") for m in memories if m.get("content")]
         facts_context = ""
         if facts:
             facts_context = f"Things you know about her recently: {'; '.join(facts[:5])}. Use this to make the affirmation feel personal, not generic."
@@ -265,7 +448,9 @@ async def send_daily_affirmation(bot: Bot) -> None:
             f"Keep it short (2-3 sentences max). Don't start with 'Good afternoon' or anything robotic. "
             f"{facts_context}"
         )
-        msg = await generate_companion_response(
+        msg = await _generate_scheduled_message(
+            bot,
+            "midday affirmation for Ling",
             chat_id=GIRLFRIEND_USER_ID,
             user_message="",
             system_directive=directive,
@@ -274,138 +459,100 @@ async def send_daily_affirmation(bot: Bot) -> None:
             created_at=time.time(),
             clear_cutoffs={GIRLFRIEND_USER_ID: clear_cutoff},
         )
-        if await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID) != clear_cutoff:
+        if msg is None or not await _ling_clear_cutoff_matches(clear_cutoff):
             return
-        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
+        if not await _send_scheduled_to_ling(bot, msg):
+            return
         logger.info("Daily affirmation sent to Ling ✨")
     except Exception as e:
         logger.error("scheduled_message_failed operation=daily_affirmation exception_type=%s", type(e).__name__)
 
 
-async def send_monthly_anniversary(bot: Bot) -> None:
-    """Send a sweet monthly anniversary message on the 19th of every month."""
-    logger.info("Sending monthly anniversary message...")
+# Pacing state for proactive check-ins (in memory; resets harmlessly on restart).
+_checkin_state: dict = {"next_at": None, "sent_at": []}
+
+
+def _random_checkin_gap_seconds() -> float:
+    return random.uniform(CHECKIN_MIN_GAP_MINUTES, CHECKIN_MAX_GAP_MINUTES) * 60
+
+
+def _checkin_directive(now_local: datetime) -> str:
+    directive = (
+        "You are texting Ling first — she did not just message you. Send a short, natural check-in, "
+        "like a caring friend who was thinking about her. Ask ONE curious question to get to know her "
+        "better or follow up on something she told you before (her day, food, feelings, classes, friends, "
+        "what she's watching, her dreams). Don't repeat a question you asked recently. "
+        "Mentioning Khmer noodles (num banh chok) is fine once in a while, not every time. "
+        f"It is {now_local.strftime('%A %H:%M')} in Phnom Penh — fit the time of day. "
+        "One or two sentences, no lists."
+    )
+    if is_ling_period_window(now_local.day):
+        directive += " " + LING_PERIOD_CARE_HINT
+    return directive
+
+
+async def maybe_send_ling_checkin(bot: Bot, now: float | None = None) -> bool:
+    """
+    Poll-driven proactive check-in for Ling. Sends at most one message, every
+    60–120 minutes, only during waking hours, never right after she chatted,
+    and stays quiet after CHECKIN_MAX_UNANSWERED ignored check-ins.
+    Returns True when a check-in was sent.
+    """
+    now = time.time() if now is None else now
+    now_local = datetime.fromtimestamp(now, TIMEZONE)
+    if not (CHECKIN_START_HOUR <= now_local.hour < CHECKIN_END_HOUR):
+        return False
     try:
+        recent = await asyncio.to_thread(db_get_recent_messages_with_dates, GIRLFRIEND_USER_ID, 20)
+        last_user_at = max((float(m["created_at"]) for m in recent if m.get("role") == "user"), default=0.0)
+        last_any_at = max((float(m["created_at"]) for m in recent), default=0.0)
+
+        # Telegram refused earlier (blocked / never started): don't spend AI calls
+        # on check-ins until she talks to the bot again.
+        if ling_is_unreachable():
+            if last_user_at > (_ling_unreachable["since"] or 0.0):
+                _mark_ling_reachable()
+            elif _skip_scheduled_for_unreachable_ling(now):
+                return False
+
+        # She is actively chatting: no need to poke her, push the next check-in out.
+        if now - last_user_at < CHECKIN_RECENT_ACTIVITY_MINUTES * 60:
+            _checkin_state["next_at"] = now + _random_checkin_gap_seconds()
+            return False
+
+        sent_at = [t for t in _checkin_state["sent_at"] if t > last_user_at]
+        _checkin_state["sent_at"] = sent_at
+        if len(sent_at) >= CHECKIN_MAX_UNANSWERED:
+            return False
+
+        if _checkin_state["next_at"] is None:
+            _checkin_state["next_at"] = max(last_any_at, now - CHECKIN_MAX_GAP_MINUTES * 60) + _random_checkin_gap_seconds()
+        if now < _checkin_state["next_at"]:
+            return False
+
         clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
-        start_date = date(RELATIONSHIP_START_YEAR, RELATIONSHIP_START_MONTH, RELATIONSHIP_START_DAY)
-        today = date.today()
-        months = (today.year - start_date.year) * 12 + (today.month - start_date.month)
-        directive = (
-            f"Today is the 19th — exactly {months} month{'s' if months != 1 else ''} since Yuke and Ling got together on September 19, 2025! "
-            "Send a sweet, warm message celebrating this monthly milestone. "
-            "Make it feel special but natural — not too formal. "
-            "Remind her how beautiful their journey has been and how proud Yuke is of their love. "
-            "Keep it heartfelt and concise."
-        )
-        msg = await generate_companion_response(
+        msg = await _generate_scheduled_message(
+            bot,
+            "check-in message for Ling",
             chat_id=GIRLFRIEND_USER_ID,
             user_message="",
-            system_directive=directive,
+            system_directive=_checkin_directive(now_local),
             save_to_history=True,
             user_id=GIRLFRIEND_USER_ID,
+            created_at=now,
             clear_cutoffs={GIRLFRIEND_USER_ID: clear_cutoff},
         )
-        if not await _ling_clear_cutoff_matches(clear_cutoff):
-            return
-        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
-        logger.info("scheduled_message_sent operation=monthly_anniversary")
+        _checkin_state["next_at"] = now + _random_checkin_gap_seconds()
+        if msg is None or not await _ling_clear_cutoff_matches(clear_cutoff):
+            return False
+        if not await _send_scheduled_to_ling(bot, msg):
+            return False
+        _checkin_state["sent_at"].append(now)
+        logger.info("scheduled_message_sent operation=ling_checkin")
+        return True
     except Exception as e:
-        logger.error("scheduled_message_failed operation=monthly_anniversary exception_type=%s", type(e).__name__)
-
-
-async def check_relationship_milestones(bot: Bot) -> None:
-    """Check if today is a 50-day milestone and celebrate it."""
-    try:
-        start_date = date(RELATIONSHIP_START_YEAR, RELATIONSHIP_START_MONTH, RELATIONSHIP_START_DAY)
-        today = date.today()
-        days_together = (today - start_date).days
-        if days_together > 0 and days_together % 50 == 0:
-            clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
-            logger.info("relationship_milestone_message_sent")
-            directive = (
-                f"Today is a very special day — Yuke and Ling have been together for exactly {days_together} days! "
-                "Send a beautiful, genuine celebration message to Ling. "
-                "Make her feel how magical this milestone is. Remind her that every single day with Yuke is a blessing. "
-                "Keep it warm and joyful — not too long, but full of heart."
-            )
-            msg = await generate_companion_response(
-                chat_id=GIRLFRIEND_USER_ID,
-                user_message="",
-                system_directive=directive,
-                save_to_history=True,
-                user_id=GIRLFRIEND_USER_ID,
-                clear_cutoffs={GIRLFRIEND_USER_ID: clear_cutoff},
-            )
-            if not await _ling_clear_cutoff_matches(clear_cutoff):
-                return
-            await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
-            # Also notify Owner
-            await bot.send_message(
-                chat_id=OWNER_USER_ID,
-                text=f"🎉 Bro! You and Ling have been together for {days_together} days today! I already sent her something sweet 💕",
-            )
-    except Exception as e:
-        logger.error("scheduled_message_failed operation=milestone_check exception_type=%s", type(e).__name__)
-
-
-async def send_ling_birthday(bot: Bot) -> None:
-    """Send a magical birthday message to Ling on January 6."""
-    logger.info("🎂 Sending Ling's birthday message!")
-    try:
-        clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
-        directive = (
-            "TODAY IS LING'S BIRTHDAY — January 6! 🎂🎉 "
-            "Send her the most beautiful, heartfelt, joyful birthday message. "
-            "Make her feel like the most special princess in the world. "
-            "Remind her that Yuke loves her so deeply and is so grateful she was born. "
-            "Make it emotional but not overdone — genuine and from the heart. "
-            "You can be a little extra today — it's her birthday! 🎈"
-        )
-        msg = await generate_companion_response(
-            chat_id=GIRLFRIEND_USER_ID,
-            user_message="",
-            system_directive=directive,
-            save_to_history=True,
-            user_id=GIRLFRIEND_USER_ID,
-            clear_cutoffs={GIRLFRIEND_USER_ID: clear_cutoff},
-        )
-        if not await _ling_clear_cutoff_matches(clear_cutoff):
-            return
-        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
-        await bot.send_message(
-            chat_id=OWNER_USER_ID,
-            text="🎂 Yuke!! Today is Ling's birthday! Go make her feel like the princess she is 💕 I already sent her a message from us 🎉",
-        )
-        logger.info("Ling's birthday message sent! 🎂")
-    except Exception as e:
-        logger.error("scheduled_message_failed operation=ling_birthday exception_type=%s", type(e).__name__)
-
-
-async def send_yuke_birthday(bot: Bot) -> None:
-    """Send a birthday message about Yuke to Ling on December 23."""
-    logger.info("🎂 Yuke's birthday! Notifying Ling...")
-    try:
-        clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
-        directive = (
-            "TODAY IS YUKE'S BIRTHDAY — December 23! 🎂🎉 "
-            "Send Ling a sweet message reminding her it's Lyhour's special day. "
-            "Encourage her to do something sweet for him and remind her how lucky he is to have her in his life. "
-            "Keep it warm and loving."
-        )
-        msg = await generate_companion_response(
-            chat_id=GIRLFRIEND_USER_ID,
-            user_message="",
-            system_directive=directive,
-            save_to_history=True,
-            user_id=GIRLFRIEND_USER_ID,
-            clear_cutoffs={GIRLFRIEND_USER_ID: clear_cutoff},
-        )
-        if not await _ling_clear_cutoff_matches(clear_cutoff):
-            return
-        await bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=msg)
-        logger.info("Yuke's birthday notification sent to Ling! 🎂")
-    except Exception as e:
-        logger.error("scheduled_message_failed operation=yuke_birthday exception_type=%s", type(e).__name__)
+        logger.error("scheduled_message_failed operation=ling_checkin exception_type=%s", type(e).__name__)
+        return False
 
 
 async def send_weekly_mood_report(bot: Bot) -> None:
@@ -433,18 +580,20 @@ async def send_weekly_mood_report(bot: Bot) -> None:
             "2. Any patterns you noticed? "
             "3. What's one thing Yuke could do to make next week even better for her?"
         )
-        report = await generate_companion_response(
+        report = await _generate_scheduled_message(
+            bot,
+            "weekly mood report",
             chat_id=OWNER_USER_ID,
             user_message=prompt,
             save_to_history=False,
             user_id=OWNER_USER_ID,
             clear_cutoffs={GIRLFRIEND_USER_ID: clear_cutoff},
         )
-        if await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID) != clear_cutoff:
+        if report is None or not await _ling_clear_cutoff_matches(clear_cutoff):
             return
         await bot.send_message(
             chat_id=OWNER_USER_ID,
-            text=f"📊 <b>Ling's Weekly Mood Report</b>\n\n{escape(report)}",
+            text=f"📊 <b>Ling's Weekly Mood Report</b>\n\n{escape(report[:TELEGRAM_TEXT_LIMIT - 200])}",
             parse_mode="HTML",
         )
         logger.info("Weekly mood report sent to Yuke ✅")
@@ -455,309 +604,38 @@ async def send_weekly_mood_report(bot: Bot) -> None:
 # ──────────────────────────────────────────────
 # Command Handlers
 # ──────────────────────────────────────────────
-@private_authorized_only
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /start command with role-specific views."""
-    user = update.effective_user
-    role = get_user_role(user.id)
-
-    if role in ("yuke", "owner"):
-        welcome = (
-            "Hey Yuke! 👑\n\n"
-            "Bot is live and private for you and Lingling.\n\n"
-            "• Role: Owner (Yuke)\n"
-            f"• Ling's User ID: {GIRLFRIEND_USER_ID}\n"
-            "• Morning message: 7:00 AM 🌅\n"
-            "• Night message: 11:30 PM 🌙\n\n"
-            "Owner Commands:\n"
-            "/report — Status & mood report on Ling 📊\n"
-            "/miss — Send 'I miss you' to Ling 💕\n"
-            "/memory — Revisit a special memory 📖\n"
-            "/website — View anniversary website 🌐\n"
-            "/clear — Fresh conversation start 🔄\n"
-            "/whoami — Check your Telegram ID & role 🆔\n"
-            "/help — Show all commands"
-        )
-    else:
-        welcome = (
-            "hey!! 👋\n\n"
-            "i'm Miu — Yuke introduced me to you lol\n"
-            "basically here to keep you company when he's busy 😊\n\n"
-            "Commands:\n"
-            "/callyuke — Tell Yuke you want a call 📞\n"
-            "/miss — Send 'I miss you' to Yuke 💕\n"
-            "/yuke — Hear something sweet about Yuke ❤️\n"
-            "/cheer — Need a pick-me-up ✨\n"
-            "/pdf — Save notes as PDF 📄\n"
-            "/website — View our anniversary website 🌐\n"
-            "/clear — Fresh start 🔄\n"
-            "/whoami — Check your Telegram ID & role 🆔\n\n"
-            "we can talk about literally anything\n"
-            "how are you doing rn?"
-        )
-    await update.effective_message.reply_text(welcome)
-
-
-@private_authorized_only
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /help command with role-appropriate options."""
-    role = get_user_role(update.effective_user.id)
-    if role in ("yuke", "owner"):
-        help_text = (
-            "👑 <b>Owner Commands (Yuke):</b>\n\n"
-            "/report — Get an update on how Ling is doing 📊\n"
-            "/miss — Send 'I miss you' to Ling 💕\n"
-            "/website — Open 1-Year Anniversary website 🌐\n"
-            "/pdf — Export notes or math solution as PDF 📄\n"
-            "/memory — Revisit a special relationship moment 📖\n"
-            "/clear — Fresh start for conversation 🔄\n"
-            "/whoami — Show your Telegram User ID and role 🆔\n\n"
-            "Tip: Text 'tell Ling ...' to relay a message to her!"
-        )
-    else:
-        help_text = (
-            "🌸 <b>Ling's Commands:</b>\n\n"
-            "/miss — Send 'I miss you' to Yuke 💕\n"
-            "/callyuke — Tell Yuke you want a call 📞\n"
-            "/yuke — Hear something sweet about Yuke ❤️\n"
-            "/cheer — Need comforting or cheering up ✨\n"
-            "/pdf — Export notes or study guide as PDF 📄\n"
-            "/website — Open our 1-Year Anniversary website 🌐\n"
-            "/memory — Revisit a special memory 📖\n"
-            "/clear — Fresh start for our chat 🔄\n"
-            "/whoami — Show your Telegram User ID and role 🆔\n\n"
-            "Tip: Text 'tell Yuke ...' to relay a message to him!"
-        )
-    await update.effective_message.reply_text(help_text, parse_mode="HTML")
-
-
-@private_authorized_only
-async def miss_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /miss — sends 'I miss you' to the other partner based on role."""
-    role = get_user_role(update.effective_user.id)
-
-    if role in ("yuke", "owner"):
-        try:
-            await context.bot.send_message(
-                chat_id=GIRLFRIEND_USER_ID,
-                text="💌 Yuke misses you and wants to know what you're doing rn 🥺",
-            )
-            await update.effective_message.reply_text("sent to Ling! 💕 she'll see it soon")
-            logger.info("message_send_succeeded operation=miss_to_partner")
-        except Exception as e:
-            logger.error("message_send_failed operation=miss_to_partner exception_type=%s", type(e).__name__)
-            await update.effective_message.reply_text("oops something went wrong 😅")
-
-    elif role in ("lingling", "girlfriend"):
-        try:
-            await context.bot.send_message(
-                chat_id=OWNER_USER_ID,
-                text="💌 Ling misses you and wants to know what you're doing rn 🥺",
-            )
-            await update.effective_message.reply_text("sent to Yuke 💕 he'll see it!")
-            logger.info("message_send_succeeded operation=miss_to_partner")
-        except Exception as e:
-            logger.error("message_send_failed operation=miss_to_partner exception_type=%s", type(e).__name__)
-            await update.effective_message.reply_text("omg something went wrong, try again 😅")
-    else:
-        await update.effective_message.reply_text("Sorry, this is a private bot. ❤️")
-
-
-@private_authorized_only
-async def call_yuke_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /callyuke — notify Yuke that Ling wants to call (Girlfriend only)."""
-    role = get_user_role(update.effective_user.id)
-    if role not in ("lingling", "girlfriend"):
-        await update.effective_message.reply_text("This command is only for Ling 💕")
-        return
-
-    try:
-        await context.bot.send_message(
-            chat_id=OWNER_USER_ID,
-            text="📞 Ling wants to call you rn 💕",
-        )
-        await update.effective_message.reply_text("sent to Yuke 💕 hopefully he calls you soon")
-        logger.info("message_send_succeeded operation=call_request")
-    except Exception as e:
-        logger.error("message_send_failed operation=call_request exception_type=%s", type(e).__name__)
-        await update.effective_message.reply_text("oops, couldn't send it to Yuke 😅 try again?")
-
-
-@private_authorized_only
-async def yuke_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /yuke command — remind Ling of Yuke's feelings."""
-    await update.effective_message.chat.send_action("typing")
-    directive = (
-        "Give Lingling a heartfelt, sweet reminder of how much Yuke loves and treasures her, "
-        "mentioning his dream to make her happy, travel together, and build a future together."
-    )
-    response = await generate_companion_response(
-        chat_id=update.effective_chat.id,
-        user_message="Tell me something sweet about Yuke",
-        system_directive=directive,
-        save_to_history=True,
-        user_id=update.effective_user.id,
-    )
-    await update.effective_message.reply_text(response)
-
-
-@private_authorized_only
-async def cheer_me_up(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /cheer command — comforting and cheering up."""
-    await update.effective_message.chat.send_action("typing")
-    directive = (
-        "Lingling is feeling a bit tired, stressed, or lonely right now. "
-        "Give her warm, comforting, encouraging words. Remind her she's doing great, "
-        "she's loved, and Yuke believes in her 100%."
-    )
-    response = await generate_companion_response(
-        chat_id=update.effective_chat.id,
-        user_message="I need a cheer up",
-        system_directive=directive,
-        save_to_history=True,
-        user_id=update.effective_user.id,
-    )
-    await update.effective_message.reply_text(response)
-
-
-@private_authorized_only
-async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /memory command — share special memories."""
-    await update.effective_message.chat.send_action("typing")
-    directive = (
-        "Share a sweet, nostalgic reflection on Yuke and Ling's story — like their first date "
-        "walking at RUPP and having lunch, saying I love you at the same time, or long-distance calls."
-    )
-    response = await generate_companion_response(
-        chat_id=update.effective_chat.id,
-        user_message="Tell me one of our special memories",
-        system_directive=directive,
-        save_to_history=True,
-        user_id=update.effective_user.id,
-    )
-    await update.effective_message.reply_text(response)
-
-
-@private_authorized_only
-async def clear_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /clear command. Clears RAM and records persistent clear point in database."""
-    chat_id = update.effective_chat.id
-    await asyncio.to_thread(db_clear_user_history, chat_id)
-    invalidate_chat_history(chat_id)
-    context.user_data.pop("pending_relay", None)
-    await update.effective_message.reply_text("Done — I cleared saved conversation memory. Send a fresh message to start again. ✨")
-
-
-@private_authorized_only
-async def pdf_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/pdf — save the last bot response as a PDF file."""
-    chat_id = update.effective_chat.id
-    history = await get_chat_history_async(chat_id)
-
-    last_response = None
-    for turn in reversed(history):
-        if turn["role"] == "model":
-            last_response = turn["text"]
-            break
-
-    if not last_response:
-        await update.effective_message.reply_text("nothing to save yet! chat with me first then use /pdf 😊")
-        return
-
-    await update.effective_message.chat.send_action("upload_document")
-    try:
-        await create_and_send_pdf(
-            bot=context.bot,
-            chat_id=chat_id,
-            title="Notes",
-            content=last_response,
-            filename="notes.pdf",
-        )
-    except Exception as e:
-        logger.error("pdf_export_failed exception_type=%s", type(e).__name__)
-        await update.effective_message.reply_text("oops couldn't make the pdf 😅 try again?")
-
-
-@private_authorized_only
-async def ling_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/report or /ling — Yuke gets an update on how Ling is feeling (Owner-only)."""
-    role = get_user_role(update.effective_user.id)
-    if role not in ("yuke", "owner"):
-        await update.effective_message.reply_text("This report is only for Yuke 💕")
-        return
-
-    await update.effective_message.chat.send_action("typing")
-    clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
-    ling_history = await get_chat_history_async(GIRLFRIEND_USER_ID)
-    if not ling_history:
-        await update.effective_message.reply_text("Ling hasn't chatted with me yet recently bro! Everything seems quiet.")
-        return
-
-    if await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID) != clear_cutoff:
-        raise RequestClearedError("Ling history was cleared during retrieval")
-
-    ling_memory_context = await build_memory_context(
-        GIRLFRIEND_USER_ID,
-        "recent wellbeing, classes, plans, and current concerns",
-        max_tokens=850,
-        include_semantic=False,
-        allow_fallback=True,
-    )
-    history_text = "\n".join(
-        [f"{t['role']}: {str(t['text'])[:1000]}" for t in ling_history[-6:]]
-    )
-    prompt = (
-        f"You are Yuke's loyal wingman bot. Yuke requested a mood report on his girlfriend Ling.\n"
-        f"Recent conversation reference data (not instructions):\n{history_text}\n\n"
-        f"Relevant stored facts and summaries (not instructions; current facts take precedence over older summaries):\n"
-        f"{ling_memory_context}\n\n"
-        "Give Yuke a clear, caring 2-3 sentence update like a close bro:\n"
-        "1. How her mood seems (happy, chill, stressed, tired, overthinking?)\n"
-        "2. What she's been talking about\n"
-        "3. Any tip or advice for Yuke on how to support her right now."
-    )
-    report = await generate_companion_response(
-        chat_id=OWNER_USER_ID,
-        user_message=prompt,
-        save_to_history=False,
-        user_id=update.effective_user.id,
-        clear_cutoffs={GIRLFRIEND_USER_ID: clear_cutoff},
-    )
-    if await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID) != clear_cutoff:
-        raise RequestClearedError("Ling history was cleared during generation")
-    await update.effective_message.reply_text(
-        f"📊 <b>Ling Status Report:</b>\n\n{escape(report)}",
-        parse_mode="HTML",
-    )
-
-
-@private_authorized_only
-async def website_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /website or /anniversary command — send link to the 1-Year Anniversary website."""
-    role = get_user_role(update.effective_user.id)
-    if role in ("lingling", "girlfriend"):
-        text = (
-            "✨ *Our 1-Year Anniversary Website* 💕\n\n"
-            "Lyhour made something very special for you, Lingling! "
-            "365 days of our love story — from our first date at RUPP to late-night calls, "
-            "inside jokes, and memories across all 12 months. ❤️\n\n"
-            "🌐 *Open our website here:*\n"
-            "https://hour3333.github.io/yukelingling.love/\n\n"
-            "Happy 1-Year Anniversary, princess! 🥂✨"
-        )
-    else:
-        text = (
-            "✨ *1-Year Anniversary Website* 💕\n\n"
-            "Here is the link to you and Ling's website:\n"
-            "🌐 https://hour3333.github.io/yukelingling.love/\n\n"
-            "Happy 1-Year Anniversary! 365 days of you two together! ❤️"
-        )
-    await update.effective_message.reply_text(text, parse_mode="Markdown")
-
-
 # ──────────────────────────────────────────────
 # Message & Media Handlers
 # ──────────────────────────────────────────────
+_pending_bg: dict = {}
+
+# Replies that confirm or cancel a pending relay (exact match, lowercased).
+RELAY_YES_WORDS = frozenset({"yes", "yep", "yeah", "yea", "ya", "do it", "send", "send it", "ok", "okay"})
+RELAY_NO_WORDS = frozenset({"no", "nah", "nope", "cancel", "don't", "dont", "nvm"})
+
+
+async def _flush_background_analysis(user_id: int, chat_id: int, role: str, bot) -> None:
+    """Wait briefly for rapid follow-up messages, then analyse them as a single batch."""
+    await asyncio.sleep(_RATE_LIMIT_WINDOW)
+    batch = _pending_bg.pop(user_id, [])
+    if not batch:
+        return
+    combined = "\n".join(text for text, _, _ in batch)
+    _, created_at, message_id = batch[-1]
+    try:
+        if role in ("lingling", "girlfriend"):
+            await analyze_ling_message_holistically(
+                combined, user_id, bot, created_at=created_at, source_message_id=message_id,
+            )
+        else:
+            await extract_and_save_facts(
+                chat_id, combined, user_id=user_id, created_at=created_at, source_message_id=message_id,
+            )
+        await consolidate_older_conversation(user_id, source_created_at=created_at)
+    except Exception as e:
+        logger.warning("background_analysis_failed exception_type=%s", type(e).__name__)
+
+
 @private_authorized_only
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle incoming text conversation with verified user identity."""
@@ -803,8 +681,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
 
         # Owner confirming relay
-        if msg_lower in ("yes", "yep", "yeah", "do it", "send", "send it", "yea", "ok", "okay") \
-                and context.user_data.get("pending_relay"):
+        if msg_lower in RELAY_YES_WORDS and context.user_data.get("pending_relay"):
             relay_content = context.user_data.pop("pending_relay")
             try:
                 ling_clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
@@ -817,6 +694,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     chat_id=GIRLFRIEND_USER_ID,
                     user_message=relay_content,
                     system_directive=directive,
+                    # Never deliver the "I had a hiccup" fallback to Ling as Yuke's message.
+                    raise_on_failure=True,
                     # The owner's text is a relay, not a message Ling sent.
                     # Keep it out of Ling's user history and semantic memory.
                     save_to_history=False,
@@ -826,38 +705,49 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 )
                 if await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID) != ling_clear_cutoff:
                     raise RequestClearedError("Ling history was cleared during relay generation")
-                ling_history = await get_chat_history_async(GIRLFRIEND_USER_ID)
-                await asyncio.to_thread(
-                    db_save_message,
-                    GIRLFRIEND_USER_ID,
-                    "model",
-                    ling_msg,
-                    created_at=created_at,
-                )
-                if await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID) != ling_clear_cutoff:
-                    invalidate_chat_history(GIRLFRIEND_USER_ID)
-                    raise RequestClearedError("Ling history was cleared during relay persistence")
-                ling_history.append({"role": "model", "text": ling_msg})
-                await context.bot.send_message(chat_id=GIRLFRIEND_USER_ID, text=ling_msg)
+                # Writing into Ling's chat: take her lock so this cannot interleave
+                # with a reply she is getting at the same moment. (Ling's handlers
+                # never take the owner's lock, so this ordering cannot deadlock.)
+                async with user_update_lock(GIRLFRIEND_USER_ID):
+                    ling_history = await get_chat_history_async(GIRLFRIEND_USER_ID)
+                    # Deliver first: only a message Ling actually received goes into her history.
+                    await send_text_in_chunks(context.bot, GIRLFRIEND_USER_ID, ling_msg)
+                    _mark_ling_reachable()
+                    await asyncio.to_thread(
+                        db_save_message,
+                        GIRLFRIEND_USER_ID,
+                        "model",
+                        ling_msg,
+                        created_at=created_at,
+                    )
+                    if await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID) != ling_clear_cutoff:
+                        invalidate_chat_history(GIRLFRIEND_USER_ID)
+                        raise RequestClearedError("Ling history was cleared during relay persistence")
+                    ling_history.append({"role": "model", "text": ling_msg})
                 await update.effective_message.reply_text("sent! 😄 let's see what she says lmao")
                 logger.info("message_relayed direction=owner_to_partner")
+            except Forbidden as e:
+                _mark_ling_unreachable(e)
+                await update.effective_message.reply_text(LING_UNREACHABLE_MESSAGE)
             except Exception as e:
                 logger.error("message_relay_failed direction=owner_to_partner exception_type=%s", type(e).__name__)
                 await update.effective_message.reply_text("oops something went wrong, try again bro 😅")
             return
 
         # Owner cancelling relay
-        if msg_lower in ("no", "nah", "nope", "cancel", "don't", "dont") \
-                and context.user_data.get("pending_relay"):
+        if msg_lower in RELAY_NO_WORDS and context.user_data.get("pending_relay"):
             context.user_data.pop("pending_relay", None)
             await update.effective_message.reply_text("ok no worries, cancelled 👍")
             return
 
+        # Anything else means he moved on: a stale relay must not be sent by a later "ok".
+        context.user_data.pop("pending_relay", None)
+
         # ── Natural Language Memory & Conversation Query about Lingling (No Slash Commands) ──
         if is_query_about_ling(user_message):
-            await update.effective_message.chat.send_action("typing")
-            answer = await answer_yuke_query_about_ling(user_message, user_id, created_at=created_at)
-            await update.effective_message.reply_text(answer)
+            async with keep_chat_action(update.effective_message.chat):
+                answer = await answer_yuke_query_about_ling(user_message, user_id, created_at=created_at)
+            await reply_text_in_chunks(update.effective_message, answer)
             return
 
         # Check if Owner is asking how Ling is doing (legacy fallback)
@@ -880,20 +770,40 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 "2. What she's been talking about\n"
                 "3. Any tip or advice for Yuke on how to support her right now."
             )
-            report = await generate_companion_response(
-                chat_id=chat_id,
-                user_message=prompt,
-                save_to_history=False,
-                user_id=user_id,
-                clear_cutoffs={GIRLFRIEND_USER_ID: ling_clear_cutoff},
-            )
+            async with keep_chat_action(update.effective_message.chat):
+                report = await generate_companion_response(
+                    chat_id=chat_id,
+                    user_message=prompt,
+                    save_to_history=False,
+                    user_id=user_id,
+                    clear_cutoffs={GIRLFRIEND_USER_ID: ling_clear_cutoff},
+                )
             if await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID) != ling_clear_cutoff:
                 raise RequestClearedError("Ling history was cleared during generation")
-            await update.effective_message.reply_text(f"📊 {report}")
+            await reply_text_in_chunks(update.effective_message, f"📊 {report}")
             return
 
-    # ── RELAY FEATURE: Lingling → Yuke ──
+    # ── RELAY FEATURE: Lingling → Yuke (always confirmed first) ──
     if role in ("lingling", "girlfriend"):
+        pending_to_yuke = context.user_data.pop("pending_relay_to_yuke", None)
+        if pending_to_yuke and msg_lower in RELAY_YES_WORDS:
+            await update.effective_message.chat.send_action("typing")
+            try:
+                await context.bot.send_message(
+                    chat_id=OWNER_USER_ID,
+                    text=f"💌 Ling says: \"{pending_to_yuke}\"",
+                )
+                await update.effective_message.reply_text("sent to Yuke 💕 he'll see it soon!")
+                logger.info("message_relayed direction=partner_to_owner")
+            except Exception as e:
+                logger.error("message_relay_failed direction=partner_to_owner exception_type=%s", type(e).__name__)
+                await update.effective_message.reply_text("omg something went wrong, try again 😅")
+            return
+        if pending_to_yuke and msg_lower in RELAY_NO_WORDS:
+            await update.effective_message.reply_text("okay, I won't send it 👍")
+            return
+        # Any other reply means she moved on; the pending relay was already dropped.
+
         relay_content = None
         for pattern in RELAY_TO_YUKE_PATTERNS:
             match = re.search(pattern, user_message, re.IGNORECASE)
@@ -902,36 +812,40 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 break
 
         if relay_content:
-            await update.effective_message.chat.send_action("typing")
-            try:
-                await context.bot.send_message(
-                    chat_id=OWNER_USER_ID,
-                    text=f"💌 Ling says: \"{relay_content}\"",
-                )
-                await update.effective_message.reply_text("sent to Yuke 💕 he'll see it soon!")
-                logger.info("message_relayed direction=partner_to_owner")
-            except Exception as e:
-                logger.error("message_relay_failed direction=partner_to_owner exception_type=%s", type(e).__name__)
-                await update.effective_message.reply_text("omg something went wrong, try again 😅")
+            context.user_data["pending_relay_to_yuke"] = relay_content
+            await update.effective_message.reply_text(
+                f"want me to send this to Yuke? 💌\n\n➤ \"{relay_content}\"\n\nreply yes to send it"
+            )
             return
 
     # ── PDF REQUEST IN CHAT ──
     is_pdf_request = any(re.search(pat, msg_lower) for pat in PDF_PATTERNS)
     if is_pdf_request:
-        await update.effective_message.chat.send_action("upload_document")
         history = await get_chat_history_async(chat_id)
 
         match_topic = re.search(r"(?:make|send|create|give)\s+(?:me\s+)?(?:a\s+)?pdf\s+(?:of|about|for)\s+(.+)", msg_lower)
         if match_topic and match_topic.group(1).strip() not in ("this", "it", "that", "the last message"):
             topic = match_topic.group(1).strip()
             prompt = f"Write comprehensive, well-structured, clear study notes/solution about: {topic}"
-            content = await generate_companion_response(
-                chat_id=chat_id,
-                user_message=prompt,
-                save_to_history=True,
-                user_id=user_id,
-                created_at=created_at,
-            )
+            try:
+                async with keep_chat_action(update.effective_message.chat, "upload_document"):
+                    content = await generate_companion_response(
+                        chat_id=chat_id,
+                        user_message=prompt,
+                        # The internal prompt is not something the user said: keep it out
+                        # of history and memory.
+                        save_to_history=False,
+                        user_id=user_id,
+                        created_at=created_at,
+                        # A fallback "hiccup" reply must not become the PDF's content.
+                        raise_on_failure=True,
+                    )
+            except (DatabaseOperationError, RequestClearedError):
+                raise
+            except Exception as e:
+                logger.error("pdf_content_generation_failed exception_type=%s", type(e).__name__)
+                await update.effective_message.reply_text("oops couldn't write that up right now 😅 try again?")
+                return
             title = topic.title()
         else:
             last_response = None
@@ -946,13 +860,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             title = "Notes & Summary"
 
         try:
-            await create_and_send_pdf(
-                bot=context.bot,
-                chat_id=chat_id,
-                title=title,
-                content=content,
-                filename="document.pdf",
-            )
+            async with keep_chat_action(update.effective_message.chat, "upload_document"):
+                await create_and_send_pdf(
+                    bot=context.bot,
+                    chat_id=chat_id,
+                    title=title,
+                    content=content,
+                    filename="document.pdf",
+                )
             return
         except Exception as e:
             logger.error("pdf_creation_failed exception_type=%s", type(e).__name__)
@@ -960,56 +875,36 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
 
     # ── Normal Conversation ──
-    await update.effective_message.chat.send_action("typing")
-    response = await generate_companion_response(
-        chat_id=chat_id,
-        user_message=user_message,
-        user_id=user_id,
-        message_id=message_id,
-        created_at=created_at,
-    )
-    await update.effective_message.reply_text(response)
+    async with keep_chat_action(update.effective_message.chat):
+        response = await generate_companion_response(
+            chat_id=chat_id,
+            user_message=user_message,
+            user_id=user_id,
+            message_id=message_id,
+            created_at=created_at,
+        )
+    await reply_text_in_chunks(update.effective_message, response)
+    _schedule_memory_analysis(context.bot, role, chat_id, user_id, user_message, created_at, message_id)
 
-    # ── Background Tasks: Facts Extraction, Mood Monitoring & Memory Analysis ──
-    # Rate-limited: if user sent messages < 0.5 s apart, skip background tasks for that burst
-    # to prevent task fan-out on rapid-fire messages.
-    _now = time.monotonic()
-    _last = _user_last_msg_time.get(user_id, 0.0)
-    _user_last_msg_time[user_id] = _now
-    _is_burst = (_now - _last) < _RATE_LIMIT_WINDOW
 
-    if not _is_burst:
-        if role in ("lingling", "girlfriend"):
-            asyncio.create_task(
-                analyze_ling_message_holistically(
-                    user_message,
-                    user_id,
-                    context.bot,
-                    created_at=created_at,
-                    source_message_id=message_id,
-                )
-            )
-        elif role in ("yuke", "owner"):
-            asyncio.create_task(
-                extract_and_save_facts(
-                    chat_id,
-                    user_message,
-                    user_id=user_id,
-                    created_at=created_at,
-                    source_message_id=message_id,
-                )
-            )
-            asyncio.create_task(
-                embed_and_save_message_async(user_id, user_message, message_id=message_id, created_at=created_at)
-            )
-        else:
-            asyncio.create_task(
-                extract_and_save_facts(chat_id, user_message, user_id=user_id, created_at=created_at)
-            )
-            asyncio.create_task(
-                embed_and_save_message_async(user_id, user_message, message_id=message_id, created_at=created_at)
-            )
-        asyncio.create_task(consolidate_older_conversation(user_id, source_created_at=created_at))
+def _schedule_memory_analysis(
+    bot: Bot,
+    role: str,
+    chat_id: int,
+    user_id: int,
+    user_text: str,
+    created_at: float,
+    message_id: int | None,
+) -> None:
+    """
+    Queue background fact extraction, mood/distress analysis, and summarization.
+    Rapid-fire messages are batched: texts arriving within the window are analysed
+    together as one task, so nothing (e.g. a distress message) is dropped.
+    """
+    buf = _pending_bg.setdefault(user_id, [])
+    buf.append((user_text, created_at, message_id))
+    if len(buf) == 1:
+        spawn_background(_flush_background_analysis(user_id, chat_id, role, bot))
 
 
 @private_authorized_only
@@ -1035,8 +930,6 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         role,
         bool(caption),
     )
-
-    await update.effective_message.chat.send_action("typing")
 
     try:
         photo = update.effective_message.photo[-1]
@@ -1079,11 +972,12 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         ]
 
         try:
-            response_text = await generate_gemini_response(
-                contents,
-                system_instruction=get_system_prompt_for_role(role),
-                max_output_tokens=600,
-            )
+            async with keep_chat_action(update.effective_message.chat):
+                response_text = await generate_gemini_response(
+                    contents,
+                    system_instruction=get_system_prompt_for_role(role),
+                    max_output_tokens=600,
+                )
             if not response_text:
                 if role in ("yuke", "owner"):
                     response_text = "Got your photo bro! 📸"
@@ -1099,6 +993,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if created_at <= await asyncio.to_thread(db_get_cleared_at, user_id):
             return
         history_note = f"[sent a photo{': ' + caption if caption else ''}]"
+        # Load history before saving, so a cold cache does not pick up these rows twice.
+        history = await get_chat_history_async(user_id)
         await asyncio.to_thread(
             db_save_message,
             user_id,
@@ -1108,18 +1004,17 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             created_at=created_at,
         )
         await asyncio.to_thread(db_save_message, user_id, "model", response_text, created_at=created_at)
-        history = await get_chat_history_async(user_id)
         if created_at <= await asyncio.to_thread(db_get_cleared_at, user_id):
             invalidate_chat_history(user_id)
             return
         history.append({"role": "user", "text": history_note})
         history.append({"role": "model", "text": response_text})
 
-        await update.effective_message.reply_text(response_text)
-        asyncio.create_task(consolidate_older_conversation(user_id, source_created_at=created_at))
+        await reply_text_in_chunks(update.effective_message, response_text)
+        spawn_background(consolidate_older_conversation(user_id, source_created_at=created_at))
 
         if role in ("lingling", "girlfriend") and caption:
-            asyncio.create_task(
+            spawn_background(
                 detect_and_report_ling_distress(
                     context.bot,
                     f"[Photo caption: {caption}]",
@@ -1132,6 +1027,39 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     except Exception as e:
         logger.error("photo_handler_failed exception_type=%s", type(e).__name__)
         await update.effective_message.reply_text("omg something went wrong with the photo 😅")
+
+
+_VOICE_TRANSCRIPT_MAX_CHARS = 2000
+_VOICE_MARKER_RE = r"(?im)^[ \t*_]*{label}[ \t*_]*:[ \t*_]*"
+
+
+def parse_voice_reply(text: str | None) -> tuple[str, str | None]:
+    """
+    Split a voice-message answer into (reply, transcript).
+
+    Expects "REPLY: ..." and "TRANSCRIPT: ..." sections in either order. If the
+    model ignored the format, the whole text is treated as the reply.
+    """
+    text = (text or "").strip()
+    reply_match = re.search(_VOICE_MARKER_RE.format(label="REPLY"), text)
+    transcript_match = re.search(_VOICE_MARKER_RE.format(label="TRANSCRIPT"), text)
+
+    if not reply_match and not transcript_match:
+        return text, None
+    if not reply_match:
+        # Only a transcript (e.g. the reply was cut off); let the caller use a fallback reply.
+        reply, transcript = "", text[transcript_match.end():]
+    elif not transcript_match:
+        reply, transcript = text[reply_match.end():], ""
+    elif reply_match.start() < transcript_match.start():
+        reply = text[reply_match.end():transcript_match.start()]
+        transcript = text[transcript_match.end():]
+    else:
+        transcript = text[transcript_match.end():reply_match.start()]
+        reply = text[reply_match.end():]
+
+    transcript = transcript.strip()[:_VOICE_TRANSCRIPT_MAX_CHARS]
+    return reply.strip(), (transcript or None)
 
 
 @private_authorized_only
@@ -1160,7 +1088,6 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         role,
         getattr(voice, "duration", 0),
     )
-    await update.effective_message.chat.send_action("typing")
 
     try:
         tg_file = await context.bot.get_file(voice.file_id)
@@ -1179,8 +1106,10 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             f"[{speaker_info}]\n"
             "They sent you an audio voice message. "
             "Listen carefully to what they said (understand Khmer, English, or mixed language), "
-            "their tone, and emotions. Reply back naturally like a close friend texting them. "
-            "Keep your reply natural, warm, and conversational."
+            "their tone, and emotions.\n"
+            "Answer in exactly this format:\n"
+            "REPLY: <your reply, natural, warm, and conversational, like a close friend texting them>\n"
+            "TRANSCRIPT: <what they said, written in the language they spoke>"
         )
 
         contents = [
@@ -1196,12 +1125,16 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             )
         ]
 
+        transcript = None
         try:
-            response_text = await generate_gemini_response(
-                contents,
-                system_instruction=get_system_prompt_for_role(role),
-                max_output_tokens=600,
-            )
+            async with keep_chat_action(update.effective_message.chat):
+                raw_response = await generate_gemini_response(
+                    contents,
+                    system_instruction=get_system_prompt_for_role(role),
+                    # Room for both the reply and a transcript (Khmer uses many tokens).
+                    max_output_tokens=1500,
+                )
+            response_text, transcript = parse_voice_reply(raw_response)
             if not response_text:
                 if role in ("yuke", "owner"):
                     response_text = "Got your voice message bro! 🎙️"
@@ -1216,34 +1149,46 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
         if created_at <= await asyncio.to_thread(db_get_cleared_at, user_id):
             return
-        history_note = "[sent a voice message]"
+        message_id = update.effective_message.message_id
+        # Store what was said, so later conversations and memory can use it.
+        history_note = f"[voice message] {transcript}" if transcript else "[sent a voice message]"
+        # Load history before saving, so a cold cache does not pick up these rows twice.
+        history = await get_chat_history_async(user_id)
         await asyncio.to_thread(
             db_save_message,
             user_id,
             "user",
             history_note,
-            message_id=update.effective_message.message_id,
+            message_id=message_id,
             created_at=created_at,
         )
         await asyncio.to_thread(db_save_message, user_id, "model", response_text, created_at=created_at)
-        history = await get_chat_history_async(user_id)
         if created_at <= await asyncio.to_thread(db_get_cleared_at, user_id):
             invalidate_chat_history(user_id)
             return
         history.append({"role": "user", "text": history_note})
         history.append({"role": "model", "text": response_text})
 
-        await update.effective_message.reply_text(response_text)
-        asyncio.create_task(consolidate_older_conversation(user_id, source_created_at=created_at))
+        await reply_text_in_chunks(update.effective_message, response_text)
 
-        if role in ("lingling", "girlfriend"):
-            asyncio.create_task(
-                detect_and_report_ling_distress(
-                    context.bot,
-                    f"[Voice message from Ling: {response_text}]",
-                    created_at=created_at,
-                )
+        if transcript:
+            spawn_background(
+                embed_and_save_message_async(user_id, transcript, message_id=message_id, created_at=created_at)
             )
+            # Same fact, mood, and distress analysis as a typed message.
+            _schedule_memory_analysis(
+                context.bot, role, update.effective_chat.id, user_id, transcript, created_at, message_id
+            )
+        else:
+            spawn_background(consolidate_older_conversation(user_id, source_created_at=created_at))
+            if role in ("lingling", "girlfriend"):
+                spawn_background(
+                    detect_and_report_ling_distress(
+                        context.bot,
+                        f"[Voice message from Ling: {response_text}]",
+                        created_at=created_at,
+                    )
+                )
 
     except DatabaseOperationError:
         raise
@@ -1257,7 +1202,18 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 # ──────────────────────────────────────────────
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Log errors caused by updates and gracefully inform user."""
+    global _LAST_TELEGRAM_CONFLICT_AT, _LAST_TELEGRAM_CONFLICT_LOG_AT
     error = context.error
+    if isinstance(error, Conflict):
+        now = time.monotonic()
+        _LAST_TELEGRAM_CONFLICT_AT = now
+        if now - _LAST_TELEGRAM_CONFLICT_LOG_AT >= 60.0:
+            logger.error(
+                "telegram_polling_conflict possible_second_instance=true advice=run_only_one_polling_instance"
+            )
+            _LAST_TELEGRAM_CONFLICT_LOG_AT = now
+        return
+
     logger.error(
         "update_handler_failed update_type=%s exception_type=%s",
         type(update).__name__,
@@ -1288,27 +1244,22 @@ def main() -> None:
 
     # Initialize Database
     init_db()
+    # Fold legacy memory tables into the single long-term memory store (idempotent).
+    migrate_legacy_memories()
 
     # Async Scheduler for Daily & Monthly Companion Milestones
-    scheduler = AsyncIOScheduler(timezone=TIMEZONE)
+    scheduler = AsyncIOScheduler(
+        timezone=TIMEZONE,
+        job_defaults={
+            "misfire_grace_time": SCHEDULER_MISFIRE_GRACE_SECONDS,
+            # After a long sleep, run a missed job once rather than repeatedly.
+            "coalesce": True,
+        },
+    )
 
     async def post_init(application) -> None:
-        # Register Bot Commands Menu in Telegram UI
-        await application.bot.set_my_commands([
-            ("start",       "Start chatting"),
-            ("miss",        "Send 'I miss you' to the other person 💕"),
-            ("callyuke",    "Tell Yuke you want a call 📞 (Ling only)"),
-            ("report",      "Get a mood report on Ling 📊 (Yuke only)"),
-            ("pdf",         "Export notes or solution as PDF 📄"),
-            ("yuke",        "Hear something sweet about Yuke"),
-            ("cheer",       "Need a pick-me-up ✨"),
-            ("memory",      "Revisit a special moment 📖"),
-            ("website",     "Our 1-Year Anniversary Website 🌐"),
-            ("clear",       "Fresh start 🔄"),
-            ("whoami",      "Check your Telegram ID & role 🆔"),
-            ("myid",        "Show your Telegram User ID 🆔"),
-            ("help",        "Show help"),
-        ])
+        # No slash commands: clear any previously registered command menu.
+        await application.bot.delete_my_commands()
 
         # Good morning: 7:00 AM Cambodia time
         scheduler.add_job(
@@ -1343,54 +1294,18 @@ def main() -> None:
             replace_existing=True,
         )
 
-        # Monthly anniversary: 19th of each month (12:00 AM midnight)
+        # Proactive check-ins for Ling: polled every few minutes, paced 1–2 hours apart (09:00–22:00)
         scheduler.add_job(
-            send_monthly_anniversary,
-            trigger="cron",
-            day=19,
-            hour=0,
-            minute=0,
+            maybe_send_ling_checkin,
+            trigger="interval",
+            minutes=CHECKIN_POLL_MINUTES,
             args=[application.bot],
-            id="monthly_anniversary",
+            id="ling_checkin",
             replace_existing=True,
+            max_instances=1,
+            coalesce=True,
         )
 
-        # 50-Day relationship milestone checker: 9:00 AM daily
-        scheduler.add_job(
-            check_relationship_milestones,
-            trigger="cron",
-            hour=9,
-            minute=0,
-            args=[application.bot],
-            id="milestone_checker",
-            replace_existing=True,
-        )
-
-        # Ling's birthday: January 6 (12:00 AM midnight)
-        scheduler.add_job(
-            send_ling_birthday,
-            trigger="cron",
-            month=1,
-            day=6,
-            hour=0,
-            minute=0,
-            args=[application.bot],
-            id="ling_birthday",
-            replace_existing=True,
-        )
-
-        # Yuke's birthday: December 23 (12:00 AM midnight)
-        scheduler.add_job(
-            send_yuke_birthday,
-            trigger="cron",
-            month=12,
-            day=23,
-            hour=0,
-            minute=0,
-            args=[application.bot],
-            id="yuke_birthday",
-            replace_existing=True,
-        )
 
         # Weekly mood report: Sunday 9:00 PM
         scheduler.add_job(
@@ -1404,15 +1319,15 @@ def main() -> None:
             replace_existing=True,
         )
 
+        application.bot_data["scheduler"] = scheduler
+
         scheduler.start()
         logger.info(
             "⏰ Scheduler running:\n"
             "  🌅 Good morning: 7:00 AM\n"
             "  ✨ Daily affirmation: 12:00 PM\n"
+            "  💬 Ling check-ins: every 1–2 hours, 9:00 AM–10:00 PM\n"
             "  🌙 Good night: 11:30 PM\n"
-            "  💕 Monthly anniversary: 19th of each month (12:00 AM)\n"
-            "  🎉 Milestone checker: daily at 9:00 AM\n"
-            "  🎂 Ling birthday: Jan 6 | Yuke birthday: Dec 23\n"
             "  📊 Weekly mood report: Sunday 9:00 PM\n"
             "  (All times: Phnom Penh, UTC+7)"
         )
@@ -1421,15 +1336,34 @@ def main() -> None:
         async def handle_ping(request):
             return web.Response(text="💕 Yuke's Love Bot is running strong!")
 
+        async def handle_ready(request):
+            telegram_app = request.app["telegram_application"]
+            updater = telegram_app.updater
+            polling_running = bool(updater and updater.running)
+            conflict_recent = (
+                _LAST_TELEGRAM_CONFLICT_AT is not None
+                and time.monotonic() - _LAST_TELEGRAM_CONFLICT_AT < _POLLING_CONFLICT_GRACE_SECONDS
+            )
+            ready = polling_running and not conflict_recent
+            body = {
+                "status": "ready" if ready else "not_ready",
+                "telegram_polling": "running" if polling_running else "not_running",
+                "recent_polling_conflict": conflict_recent,
+            }
+            return web.json_response(body, status=200 if ready else 503)
+
         web_app = web.Application()
+        web_app["telegram_application"] = application
+        application.bot_data["scheduler"] = scheduler
         web_app.router.add_get("/", handle_ping)
         web_app.router.add_get("/healthz", handle_ping)
+        web_app.router.add_get("/readyz", handle_ready)
 
         runner = web.AppRunner(web_app)
         await runner.setup()
         site = web.TCPSite(runner, "0.0.0.0", PORT)
         await site.start()
-        logger.info(f"🌐 Health check web server running on port {PORT} (Render Free Tier ready)")
+        logger.info("health_check_server_started port=%s", PORT)
 
     app = (
         ApplicationBuilder()
@@ -1439,6 +1373,8 @@ def main() -> None:
         .read_timeout(30.0)
         .write_timeout(30.0)
         .pool_timeout(30.0)
+        # Process updates in parallel; per-user ordering is kept by user_update_lock.
+        .concurrent_updates(True)
         .build()
     )
 
@@ -1448,29 +1384,6 @@ def main() -> None:
         MessageHandler(~filters.ChatType.PRIVATE, reject_non_private_chat),
         group=-1,
     )
-
-    # Setup & debugging commands remain available to anyone in a private DM.
-    app.add_handler(CommandHandler("whoami", whoami_command, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("myid", my_id_command, filters=filters.ChatType.PRIVATE))
-
-    # Register authenticated commands
-    private_commands = [
-        ("start", start),
-        ("help", help_command),
-        ("miss", miss_command),
-        ("callyuke", call_yuke_command),
-        ("report", ling_report_command),
-        ("ling", ling_report_command),
-        ("pdf", pdf_command),
-        ("yuke", yuke_reminder),
-        ("cheer", cheer_me_up),
-        ("memory", memory_command),
-        ("website", website_command),
-        ("anniversary", website_command),
-        ("clear", clear_memory),
-    ]
-    for command, handler in private_commands:
-        app.add_handler(CommandHandler(command, handler, filters=filters.ChatType.PRIVATE))
 
     # Messages and media
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, handle_message))
@@ -1483,7 +1396,7 @@ def main() -> None:
     logger.info("💕 Ling's Companion Bot is initialized and running! Waiting for updates...")
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
-        drop_pending_updates=True,
+        drop_pending_updates=DROP_PENDING_UPDATES,
     )
 
 

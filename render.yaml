@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: yuke-love-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.9
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: DROP_PENDING_UPDATES
+        value: "false"
+      - key: DATABASE_URL
+        sync: false
+      - key: OWNER_USER_ID
+        sync: false
+      - key: GIRLFRIEND_USER_ID
+        sync: false
