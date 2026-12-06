@@ -51,7 +51,6 @@ from config import (
     GIRLFRIEND_USER_ID,
     AUTHORIZED_USER_IDS,
     get_user_role,
-    get_system_prompt_for_role,
     PDF_PATTERNS,
     HOW_IS_LING_PATTERNS,
     RELAY_TO_LING_PATTERNS,
@@ -76,6 +75,7 @@ from ai_service import (
     invalidate_chat_history,
     generate_gemini_response,
     generate_companion_response,
+    build_media_contents,
     validate_and_sanitize_response,
     detect_and_report_ling_distress,
     extract_and_save_facts,
@@ -960,48 +960,33 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         tg_file = await context.bot.get_file(photo.file_id)
         image_bytes = await tg_file.download_as_bytearray()
 
-        if role in ("lingling", "girlfriend"):
-            speaker_info = "You are chatting with LINGLING (Ling) — Yuke's girlfriend, the princess. NEVER call her Yuke or bro."
-        elif role in ("yuke", "owner"):
-            speaker_info = "You are chatting with YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. Call him Yuke or bro. NEVER call him Ling."
-        else:
-            speaker_info = "You are chatting with an unknown guest. Be polite and general."
+        query_text = f"[sent a photo with caption: {caption}]" if caption else "[sent a photo]"
+        instruction = (
+            "They just sent you this photo"
+            + (f' with the caption "{caption}"' if caption else " with no caption")
+            + ". React naturally like a close friend over text: short and casual, and connect it "
+            "to what you've been talking about when it fits. If there's a problem or text in it, help with it.\n"
+            "Answer in exactly this format:\n"
+            "REPLY: <your reply to them>\n"
+            "PHOTO: <one short factual sentence describing what the photo shows, for your own memory>"
+        )
+        system_instruction, contents = await build_media_contents(
+            user_id,
+            types.Part.from_bytes(data=bytes(image_bytes), mime_type="image/jpeg"),
+            query_text,
+            instruction,
+        )
 
-        if caption:
-            prompt_text = (
-                f"[{speaker_info}]\n"
-                f"They sent a photo with this caption: \"{caption}\"\n"
-                "React to both the photo and caption naturally like a close friend would over text. "
-                "Keep it short and casual."
-            )
-        else:
-            prompt_text = (
-                f"[{speaker_info}]\n"
-                "They sent you a photo with no caption. "
-                "React to it naturally like a close friend would — short, casual, curious or funny. "
-                "If there's text in the photo, you can read and comment on it."
-            )
-
-        contents = [
-            types.Content(
-                role="user",
-                parts=[
-                    types.Part.from_bytes(
-                        data=bytes(image_bytes),
-                        mime_type="image/jpeg",
-                    ),
-                    types.Part.from_text(text=prompt_text),
-                ],
-            )
-        ]
-
+        photo_description = None
         try:
             async with keep_chat_action(update.effective_message.chat):
-                response_text = await generate_gemini_response(
+                raw_response = await generate_gemini_response(
                     contents,
-                    system_instruction=get_system_prompt_for_role(role),
-                    max_output_tokens=600,
+                    system_instruction=system_instruction,
+                    # Room for the reply, a description, and a worked math problem.
+                    max_output_tokens=1500,
                 )
+            response_text, photo_description = parse_photo_reply(raw_response)
             if not response_text:
                 if role in ("yuke", "owner"):
                     response_text = "Got your photo bro! 📸"
@@ -1017,6 +1002,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if created_at <= await asyncio.to_thread(db_get_cleared_at, user_id):
             return
         history_note = f"[sent a photo{': ' + caption if caption else ''}]"
+        if photo_description:
+            # Remember what was in it, so "the food I sent you earlier" makes sense later.
+            history_note += f" (photo shows: {photo_description})"
         # Load history before saving, so a cold cache does not pick up these rows twice.
         history = await get_chat_history_async(user_id)
         await asyncio.to_thread(
@@ -1035,16 +1023,30 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         history.append({"role": "model", "text": response_text})
 
         await reply_text_in_chunks(update.effective_message, response_text)
-        spawn_background(consolidate_older_conversation(user_id, source_created_at=created_at))
 
-        if role in ("lingling", "girlfriend") and caption:
+        if photo_description:
+            # Same fact, mood, and distress analysis as a typed message, on what
+            # was shown and said (never on the bot's own reply).
+            photo_summary = f"Sent a photo showing {photo_description}" + (f'. Caption: "{caption}"' if caption else "")
             spawn_background(
-                detect_and_report_ling_distress(
-                    context.bot,
-                    f"[Photo caption: {caption}]",
-                    created_at=created_at,
+                embed_and_save_message_async(
+                    user_id, photo_summary, message_id=update.effective_message.message_id, created_at=created_at,
                 )
             )
+            _schedule_memory_analysis(
+                context.bot, role, update.effective_chat.id, user_id, photo_summary,
+                created_at, update.effective_message.message_id,
+            )
+        else:
+            spawn_background(consolidate_older_conversation(user_id, source_created_at=created_at))
+            if role in ("lingling", "girlfriend") and caption:
+                spawn_background(
+                    detect_and_report_ling_distress(
+                        context.bot,
+                        f"[Photo caption: {caption}]",
+                        created_at=created_at,
+                    )
+                )
 
     except DatabaseOperationError:
         raise
@@ -1054,7 +1056,33 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 _VOICE_TRANSCRIPT_MAX_CHARS = 2000
+_PHOTO_DESCRIPTION_MAX_CHARS = 300
 _VOICE_MARKER_RE = r"(?im)^[ \t*_]*{label}[ \t*_]*:[ \t*_]*"
+
+
+def _split_labeled_reply(text: str | None, other_label: str) -> tuple[str, str]:
+    """Split "REPLY: ..." and "<OTHER>: ..." sections (either order) into (reply, other)."""
+    text = (text or "").strip()
+    reply_match = re.search(_VOICE_MARKER_RE.format(label="REPLY"), text)
+    other_match = re.search(_VOICE_MARKER_RE.format(label=other_label), text)
+
+    if not reply_match and not other_match:
+        return text, ""
+    if not reply_match:
+        # Only the second section (e.g. the reply was cut off); the caller uses a fallback reply.
+        return "", text[other_match.end():]
+    if not other_match:
+        return text[reply_match.end():], ""
+    if reply_match.start() < other_match.start():
+        return text[reply_match.end():other_match.start()], text[other_match.end():]
+    return text[reply_match.end():], text[other_match.end():reply_match.start()]
+
+
+def parse_photo_reply(text: str | None) -> tuple[str, str | None]:
+    """Split a photo answer into (reply, description of what the photo shows)."""
+    reply, description = _split_labeled_reply(text, "PHOTO")
+    description = " ".join(description.split())[:_PHOTO_DESCRIPTION_MAX_CHARS]
+    return reply.strip(), (description or None)
 
 
 def parse_voice_reply(text: str | None) -> tuple[str, str | None]:
@@ -1064,24 +1092,7 @@ def parse_voice_reply(text: str | None) -> tuple[str, str | None]:
     Expects "REPLY: ..." and "TRANSCRIPT: ..." sections in either order. If the
     model ignored the format, the whole text is treated as the reply.
     """
-    text = (text or "").strip()
-    reply_match = re.search(_VOICE_MARKER_RE.format(label="REPLY"), text)
-    transcript_match = re.search(_VOICE_MARKER_RE.format(label="TRANSCRIPT"), text)
-
-    if not reply_match and not transcript_match:
-        return text, None
-    if not reply_match:
-        # Only a transcript (e.g. the reply was cut off); let the caller use a fallback reply.
-        reply, transcript = "", text[transcript_match.end():]
-    elif not transcript_match:
-        reply, transcript = text[reply_match.end():], ""
-    elif reply_match.start() < transcript_match.start():
-        reply = text[reply_match.end():transcript_match.start()]
-        transcript = text[transcript_match.end():]
-    else:
-        transcript = text[transcript_match.end():reply_match.start()]
-        reply = text[reply_match.end():]
-
+    reply, transcript = _split_labeled_reply(text, "TRANSCRIPT")
     transcript = transcript.strip()[:_VOICE_TRANSCRIPT_MAX_CHARS]
     return reply.strip(), (transcript or None)
 
@@ -1119,42 +1130,27 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         raw_mime = getattr(voice, "mime_type", "audio/ogg") or "audio/ogg"
         mime_type = raw_mime.split(";")[0].strip() if ";" in raw_mime else raw_mime
 
-        if role in ("lingling", "girlfriend"):
-            speaker_info = "You are chatting with LINGLING (Ling) — Yuke's girlfriend, the princess. NEVER call her Yuke or bro."
-        elif role in ("yuke", "owner"):
-            speaker_info = "You are chatting with YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. Call him Yuke or bro. NEVER call him Ling."
-        else:
-            speaker_info = "You are chatting with an unknown guest. Be polite and general."
-
-        prompt_text = (
-            f"[{speaker_info}]\n"
-            "They sent you an audio voice message. "
-            "Listen carefully to what they said (understand Khmer, English, or mixed language), "
-            "their tone, and emotions.\n"
+        instruction = (
+            "They just sent you this voice message. Listen carefully to what they said "
+            "(Khmer, English, or mixed), their tone, and emotions, and reply like a close friend "
+            "texting back, connecting it to what you've been talking about when it fits.\n"
             "Answer in exactly this format:\n"
-            "REPLY: <your reply, natural, warm, and conversational, like a close friend texting them>\n"
+            "REPLY: <your reply, natural, warm, and conversational>\n"
             "TRANSCRIPT: <what they said, written in the language they spoke>"
         )
-
-        contents = [
-            types.Content(
-                role="user",
-                parts=[
-                    types.Part.from_bytes(
-                        data=bytes(audio_bytes),
-                        mime_type=mime_type,
-                    ),
-                    types.Part.from_text(text=prompt_text),
-                ],
-            )
-        ]
+        system_instruction, contents = await build_media_contents(
+            user_id,
+            types.Part.from_bytes(data=bytes(audio_bytes), mime_type=mime_type),
+            "[sent a voice message]",
+            instruction,
+        )
 
         transcript = None
         try:
             async with keep_chat_action(update.effective_message.chat):
                 raw_response = await generate_gemini_response(
                     contents,
-                    system_instruction=get_system_prompt_for_role(role),
+                    system_instruction=system_instruction,
                     # Room for both the reply and a transcript (Khmer uses many tokens).
                     max_output_tokens=1500,
                 )

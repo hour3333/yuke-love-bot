@@ -2395,3 +2395,108 @@ def test_voice_without_transcript_skips_distress_check_on_bot_reply(monkeypatch)
 
     update.effective_message.reply_text.assert_awaited_once_with("aww that sounds so sad 🥺")
     distress.assert_not_called()
+
+
+# ──────────────────────────────────────────────
+# Photos and voice notes use chat history and memory
+# ──────────────────────────────────────────────
+def _media_context(file_id):
+    tg_file = MagicMock()
+    tg_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"\xff\xd8media"))
+    context = MagicMock()
+    context.bot.get_file = AsyncMock(return_value=tg_file)
+    return context
+
+
+def _prompt_text(contents):
+    return "\n".join(p.text or "" for c in contents for p in c.parts if getattr(p, "text", None))
+
+
+def test_photo_reply_sees_recent_chat_and_remembers_what_was_shown(monkeypatch):
+    import asyncio
+    import bot
+
+    database.db_save_message(config.GIRLFRIEND_USER_ID, "user", "synthetic marker: i'm so hungry rn")
+    seen = {}
+
+    async def fake_gemini(contents, **kwargs):
+        seen["prompt"] = _prompt_text(contents)
+        seen["system"] = kwargs.get("system_instruction")
+        return "REPLY: omg that looks so good, finally food!! 🍜\nPHOTO: a bowl of num banh chok noodles"
+
+    monkeypatch.setattr(bot, "generate_gemini_response", fake_gemini)
+    analyses = []
+    monkeypatch.setattr(bot, "_schedule_memory_analysis", lambda *args: analyses.append(args))
+    monkeypatch.setattr(bot, "spawn_background", lambda coro: coro.close())
+
+    update = _mock_update(config.GIRLFRIEND_USER_ID)
+    update.effective_message.message_id = 77
+    update.effective_message.caption = "lunch"
+    update.effective_message.photo = [SimpleNamespace(file_id="photo-1")]
+
+    asyncio.run(bot.handle_photo(update, _media_context("photo-1")))
+
+    assert "synthetic marker: i'm so hungry rn" in seen["prompt"]
+    assert seen["system"] == config.SYSTEM_PROMPT_LINGLING
+    update.effective_message.reply_text.assert_awaited_once_with("omg that looks so good, finally food!! 🍜")
+    stored = [t["text"] for t in database.db_load_recent_history(config.GIRLFRIEND_USER_ID, limit=10)]
+    assert stored[-2] == "[sent a photo: lunch] (photo shows: a bowl of num banh chok noodles)"
+    assert analyses and "num banh chok" in analyses[0][4] and "lunch" in analyses[0][4]
+
+
+def test_photo_reply_without_description_still_works(monkeypatch):
+    import asyncio
+    import bot
+
+    monkeypatch.setattr(bot, "generate_gemini_response", AsyncMock(return_value="cute!! where is this? 🌸"))
+    analyses = []
+    monkeypatch.setattr(bot, "_schedule_memory_analysis", lambda *args: analyses.append(args))
+    monkeypatch.setattr(bot, "spawn_background", lambda coro: coro.close())
+
+    update = _mock_update(config.GIRLFRIEND_USER_ID)
+    update.effective_message.message_id = 78
+    update.effective_message.caption = None
+    update.effective_message.photo = [SimpleNamespace(file_id="photo-2")]
+
+    asyncio.run(bot.handle_photo(update, _media_context("photo-2")))
+
+    update.effective_message.reply_text.assert_awaited_once_with("cute!! where is this? 🌸")
+    stored = [t["text"] for t in database.db_load_recent_history(config.GIRLFRIEND_USER_ID, limit=10)]
+    assert stored == ["[sent a photo]", "cute!! where is this? 🌸"]
+    assert analyses == []
+
+
+def test_voice_reply_sees_recent_chat(monkeypatch):
+    import asyncio
+    import bot
+
+    database.db_save_message(config.GIRLFRIEND_USER_ID, "user", "synthetic marker: exam tomorrow")
+    seen = {}
+
+    async def fake_gemini(contents, **kwargs):
+        seen["prompt"] = _prompt_text(contents)
+        return "REPLY: you'll do great 💕\nTRANSCRIPT: i'm nervous"
+
+    monkeypatch.setattr(bot, "generate_gemini_response", fake_gemini)
+    monkeypatch.setattr(bot, "_schedule_memory_analysis", lambda *args: None)
+    monkeypatch.setattr(bot, "spawn_background", lambda coro: coro.close())
+
+    update = _mock_update(config.GIRLFRIEND_USER_ID)
+    update.effective_message.message_id = 79
+    update.effective_message.voice = SimpleNamespace(file_id="voice-9", mime_type="audio/ogg", duration=2)
+
+    asyncio.run(bot.handle_voice(update, _media_context("voice-9")))
+
+    assert "synthetic marker: exam tomorrow" in seen["prompt"]
+    assert "TRANSCRIPT:" in seen["prompt"]
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("REPLY: so pretty\nPHOTO: a sunset over the river", ("so pretty", "a sunset over the river")),
+    ("PHOTO: a cat\nREPLY: awww", ("awww", "a cat")),
+    ("just a plain reply", ("just a plain reply", None)),
+])
+def test_parse_photo_reply(text, expected):
+    import bot
+
+    assert bot.parse_photo_reply(text) == expected

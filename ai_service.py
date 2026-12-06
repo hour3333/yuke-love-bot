@@ -825,6 +825,85 @@ def validate_and_sanitize_response(reply: str, role: str) -> str:
     return clean
 
 
+def _speaker_banner(role: str) -> str:
+    """Who is texting right now, plus time-of-day and care context for Ling."""
+    if role in ("lingling", "girlfriend"):
+        banner = (
+            "⚠️ CURRENT SPEAKER: LINGLING (Ling) — Yuke's girlfriend, princess. "
+            "Call her Ling or Lingling. NEVER call her Yuke or bro."
+        )
+        now_local = datetime.now(TIMEZONE)
+        banner += f" Now in Phnom Penh: {now_local.strftime('%A %d %B, %H:%M')}."
+        if is_ling_period_window(now_local.day):
+            banner += " " + LING_PERIOD_CARE_HINT
+        return banner
+    if role in ("yuke", "owner"):
+        return (
+            "⚠️ CURRENT SPEAKER: YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. "
+            "Call him Yuke or bro. NEVER call him Ling or Lingling."
+        )
+    return "⚠️ CURRENT SPEAKER: UNKNOWN user. Be polite, general, and do not disclose private details."
+
+
+def _history_contents(history_turns: List[Dict[str, str]]) -> List[Any]:
+    """
+    Recent turns as Gemini contents, newest kept first, within a rolling window and
+    a rough character budget so one very long message cannot crowd out the rest.
+    """
+    bounded_history = []
+    history_chars_left = MAX_HISTORY_CONTEXT_TOKENS * 4
+    per_message_limit = min(4000, history_chars_left)
+    for turn in reversed(history_turns[-MAX_HISTORY_MESSAGES:]):
+        text = str(turn.get("text") or "")[:per_message_limit]
+        estimated_chars = len(text) + 24
+        if estimated_chars > history_chars_left:
+            continue
+        bounded_history.append({"role": turn.get("role", "user"), "text": text})
+        history_chars_left -= estimated_chars
+    bounded_history.reverse()
+    return [
+        types.Content(
+            role="user" if turn["role"] == "user" else "model",
+            parts=[types.Part.from_text(text=turn["text"])],
+        )
+        for turn in bounded_history
+    ]
+
+
+async def build_media_contents(
+    user_id: int,
+    media_part: Any,
+    query_text: str,
+    instruction: str,
+) -> Tuple[str, List[Any]]:
+    """
+    Build (system_instruction, contents) for a photo or voice message, with the same
+    context a text reply gets: who is talking, recent chat, and relevant memories.
+
+    query_text (e.g. the caption) steers memory retrieval; instruction says how to
+    answer. Nothing is saved here: the caller stores the turn once it knows what
+    the media contained.
+    """
+    role = get_user_role(user_id)
+    history = await get_chat_history_async(user_id)
+    memory_context = await build_memory_context(
+        user_id,
+        query_text,
+        max_tokens=MEMORY_CONTEXT_MAX_TOKENS,
+        recent_history=history,
+    )
+    reference_prompt = _format_memory_reference(memory_context, query_text)
+    prompt = f"[Context: {_speaker_banner(role)}]\n{reference_prompt}\n\n{instruction}"
+    contents = _history_contents(history)
+    contents.append(
+        types.Content(
+            role="user",
+            parts=[media_part, types.Part.from_text(text=prompt)],
+        )
+    )
+    return get_system_prompt_for_role(role), contents
+
+
 async def generate_companion_response(
     chat_id: int,
     user_message: str,
@@ -857,25 +936,7 @@ async def generate_companion_response(
     # Dynamic role-based system instruction
     system_instruction = get_system_prompt_for_role(role)
 
-    # Contextual speaker banner
-    if role in ("lingling", "girlfriend"):
-        speaker_info = (
-            "⚠️ CURRENT SPEAKER: LINGLING (Ling) — Yuke's girlfriend, princess. "
-            "Call her Ling or Lingling. NEVER call her Yuke or bro."
-        )
-        now_local = datetime.now(TIMEZONE)
-        speaker_info += f" Now in Phnom Penh: {now_local.strftime('%A %d %B, %H:%M')}."
-        if is_ling_period_window(now_local.day):
-            speaker_info += " " + LING_PERIOD_CARE_HINT
-    elif role in ("yuke", "owner"):
-        speaker_info = (
-            "⚠️ CURRENT SPEAKER: YUKE (Choun Lyhour) — the creator of this bot, Ling's boyfriend. "
-            "Call him Yuke or bro. NEVER call him Ling or Lingling."
-        )
-    else:
-        speaker_info = (
-            "⚠️ CURRENT SPEAKER: UNKNOWN user. Be polite, general, and do not disclose private details."
-        )
+    speaker_info = _speaker_banner(role)
 
     # Retrieve a bounded blend of identity, recent turns, canonical facts,
     # older summaries, and semantic matches before assembling the Gemini turn.
@@ -921,27 +982,8 @@ async def generate_companion_response(
 
     # Keep a configurable rolling window and a second token-ish budget so one
     # unusually long message cannot turn the prompt into hundreds of turns.
-    contents = []
     history_turns = history[:-1] if (save_to_history and has_user_text) else history
-    bounded_history = []
-    history_chars_left = MAX_HISTORY_CONTEXT_TOKENS * 4
-    per_message_limit = min(4000, history_chars_left)
-    for turn in reversed(history_turns[-MAX_HISTORY_MESSAGES:]):
-        text = str(turn.get("text") or "")[:per_message_limit]
-        estimated_chars = len(text) + 24
-        if estimated_chars > history_chars_left:
-            continue
-        bounded_history.append({"role": turn.get("role", "user"), "text": text})
-        history_chars_left -= estimated_chars
-    bounded_history.reverse()
-    for turn in bounded_history:
-        gemini_role = "user" if turn["role"] == "user" else "model"
-        contents.append(
-            types.Content(
-                role=gemini_role,
-                parts=[types.Part.from_text(text=turn["text"])],
-            )
-        )
+    contents = _history_contents(history_turns)
 
     contents.append(
         types.Content(
