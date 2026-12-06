@@ -48,7 +48,7 @@ The bot has no slash commands; everything works by chatting normally.
 | Yuke | "how's Ling?", "is she okay?", "what did Ling say about her exam?" | A grounded update built from her recent chats and memories |
 | Both | "make a pdf of this" / "make a pdf about integrals" | Sends the last answer, or new notes on the topic, as a PDF |
 
-Scheduled messages for Ling: good morning (7:00), daily affirmation (12:00), check-ins every 1–2 hours (9:00–22:00, paused after 2 unanswered), good night (23:30). Yuke gets a weekly mood report on Sundays at 21:00. All times are Phnom Penh.
+Scheduled messages for Ling: good morning (7:00; on her birthday, set as `LING_BIRTHDAY=MM-DD` in `.env`, a happy birthday message instead, and Yuke gets a reminder), daily affirmation (12:00), check-ins every 1–2 hours (9:00–22:00, paused after 2 unanswered), good night (23:30). Yuke gets a weekly mood report on Sundays at 21:00. All times are Phnom Penh.
 
 ---
 
@@ -121,7 +121,7 @@ Conversation text, relevant retrieved history and stored facts, and submitted ph
 
 Voice messages are transcribed by Gemini while it writes the reply. The transcript (not the audio) is saved as that turn's message, so it is remembered, searched, and analyzed for facts, mood, and distress the same way as typed text. Clearing memory hides transcripts like any other message.
 
-Scheduled messages (greetings, affirmations, anniversaries, birthdays, and the weekly report) retry up to three times if Gemini fails. If every attempt fails, the message is skipped and the owner gets a short private notice instead of the partner receiving an error reply. A job that was due while the computer was asleep still runs if it is less than an hour late.
+Scheduled messages (greetings, affirmations, check-ins, the birthday message, and the weekly report) retry up to three times if Gemini fails. If every attempt fails, the message is skipped and the owner gets a short private notice instead of the partner receiving an error reply. A job that was due while the computer was asleep still runs if it is less than an hour late.
 
 When distress detection triggers, the bot privately sends the configured owner a generic check-in alert. The alert contains neither the original message nor a model-generated summary.
 

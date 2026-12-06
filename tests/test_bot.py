@@ -2574,3 +2574,62 @@ def test_morning_and_night_messages_include_follow_ups(monkeypatch, job):
     asyncio.run(getattr(bot, job)(tg))
 
     assert "has an exam" in generate.await_args.kwargs["system_directive"]
+
+
+# ──────────────────────────────────────────────
+# Ling's birthday (date comes from LING_BIRTHDAY in .env)
+# ──────────────────────────────────────────────
+@pytest.mark.parametrize("raw, expected", [
+    ("01-06", (1, 6)), (" 1-6 ", (1, 6)), ("12-31", (12, 31)), ("02-29", (2, 29)), ("", None), (None, None),
+])
+def test_parse_month_day(raw, expected):
+    assert config.parse_month_day(raw, "LING_BIRTHDAY") == expected
+
+
+@pytest.mark.parametrize("raw", ["13-01", "02-30", "6 jan", "2026-01-06", "01/06"])
+def test_parse_month_day_rejects_bad_dates(raw):
+    with pytest.raises(ValueError):
+        config.parse_month_day(raw, "LING_BIRTHDAY")
+
+
+def test_is_ling_birthday(monkeypatch):
+    monkeypatch.setattr(config, "LING_BIRTHDAY", (1, 6))
+    assert config.is_ling_birthday(date(2027, 1, 6))
+    assert not config.is_ling_birthday(date(2027, 1, 7))
+    monkeypatch.setattr(config, "LING_BIRTHDAY", None)
+    assert not config.is_ling_birthday(date(2027, 1, 6))
+    # A 29 February birthday is celebrated on 28 February in other years.
+    monkeypatch.setattr(config, "LING_BIRTHDAY", (2, 29))
+    assert config.is_ling_birthday(date(2027, 2, 28))
+    assert config.is_ling_birthday(date(2028, 2, 29))
+    assert not config.is_ling_birthday(date(2028, 2, 28))
+
+
+def _run_good_morning(monkeypatch, birthday, now):
+    import asyncio
+    import bot
+
+    monkeypatch.setattr(config, "LING_BIRTHDAY", birthday)
+    generate = AsyncMock(return_value="happy birthday ling!! 🎂")
+    monkeypatch.setattr(bot, "generate_companion_response", generate)
+    monkeypatch.setattr(bot, "build_follow_up_context", AsyncMock(return_value=""))
+    tg = MagicMock()
+    tg.send_message = AsyncMock()
+    asyncio.run(bot.send_good_morning(tg, now=now))
+    sent_to = [c.kwargs["chat_id"] for c in tg.send_message.await_args_list]
+    return generate.await_args.kwargs["system_directive"], sent_to, tg
+
+
+def test_birthday_morning_wishes_ling_and_reminds_yuke(monkeypatch):
+    directive, sent_to, tg = _run_good_morning(monkeypatch, (1, 6), _pp_ts(2027, 1, 6, 7))
+
+    assert "BIRTHDAY" in directive
+    assert sent_to == [config.GIRLFRIEND_USER_ID, config.OWNER_USER_ID]
+    assert "birthday" in tg.send_message.await_args_list[1].kwargs["text"].lower()
+
+
+def test_normal_morning_has_no_birthday(monkeypatch):
+    directive, sent_to, _ = _run_good_morning(monkeypatch, (1, 6), _pp_ts(2027, 1, 7, 7))
+
+    assert "BIRTHDAY" not in directive
+    assert sent_to == [config.GIRLFRIEND_USER_ID]

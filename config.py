@@ -4,7 +4,9 @@ Contains environment variables, constants, user IDs, and system prompts.
 """
 
 import os
-from datetime import datetime
+import re
+import calendar
+from datetime import date, datetime
 import pytz
 from dotenv import load_dotenv
 
@@ -165,6 +167,36 @@ CHECKIN_MAX_GAP_MINUTES = 120
 CHECKIN_RECENT_ACTIVITY_MINUTES = 60   # skip if Ling messaged this recently
 CHECKIN_MAX_UNANSWERED = 2             # then stay quiet until she replies
 CHECKIN_POLL_MINUTES = 10
+
+
+def parse_month_day(raw: str | None, name: str) -> tuple[int, int] | None:
+    """Parse "MM-DD" (e.g. "01-06") into (month, day); empty means not set."""
+    value = (raw or "").strip().strip("'\"")
+    if not value:
+        return None
+    match = re.fullmatch(r"(\d{1,2})-(\d{1,2})", value)
+    if not match:
+        raise ValueError(f"{name} must look like MM-DD, for example 01-06")
+    month, day = int(match.group(1)), int(match.group(2))
+    try:
+        date(2000, month, day)  # 2000 is a leap year, so 02-29 is allowed
+    except ValueError:
+        raise ValueError(f"{name} is not a real date: {value}") from None
+    return month, day
+
+
+# Ling's birthday as MM-DD, kept in .env rather than in the code. Unset: no birthday message.
+LING_BIRTHDAY = parse_month_day(os.getenv("LING_BIRTHDAY"), "LING_BIRTHDAY")
+
+
+def is_ling_birthday(day: date) -> bool:
+    """True on Ling's birthday (a 29 February birthday counts on 28 February in other years)."""
+    if LING_BIRTHDAY is None:
+        return False
+    month, dom = LING_BIRTHDAY
+    if (day.month, day.day) == (month, dom):
+        return True
+    return (month, dom) == (2, 29) and not calendar.isleap(day.year) and (day.month, day.day) == (2, 28)
 
 
 def is_ling_period_window(day_of_month: int) -> bool:

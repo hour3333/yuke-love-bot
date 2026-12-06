@@ -47,6 +47,7 @@ from config import (
     CHECKIN_POLL_MINUTES,
     LING_PERIOD_CARE_HINT,
     is_ling_period_window,
+    is_ling_birthday,
     OWNER_USER_ID,
     GIRLFRIEND_USER_ID,
     AUTHORIZED_USER_IDS,
@@ -393,23 +394,40 @@ async def _generate_scheduled_message(bot: Bot, description: str, **kwargs) -> s
     return None
 
 
-async def send_good_morning(bot: Bot) -> None:
-    """Send an automatic sweet morning greeting to Ling at 7:00 AM."""
+BIRTHDAY_MORNING_DIRECTIVE = (
+    "TODAY IS LING'S BIRTHDAY! 🎂 Instead of a normal good morning, send her a beautiful, heartfelt, "
+    "joyful happy birthday message. Make her feel celebrated and loved like the princess she is, tell her "
+    "Yuke is so lucky to have her and is celebrating her today, and wish her an amazing year ahead. "
+    "You can be a little extra today with emojis and sweetness, but keep it a text message, not an essay."
+)
+BIRTHDAY_OWNER_REMINDER = (
+    "🎂 Yuke!! Today is Ling's birthday! I already sent her a happy birthday message this morning. "
+    "Go make her feel special 💕"
+)
+
+
+async def send_good_morning(bot: Bot, now: float | None = None) -> None:
+    """Send Ling's 7:00 AM greeting; on her birthday it is a birthday message and Yuke gets a reminder."""
     logger.info("Sending good morning message to Ling...")
+    now = time.time() if now is None else now
+    birthday = is_ling_birthday(datetime.fromtimestamp(now, TIMEZONE).date())
     try:
         clear_cutoff = await asyncio.to_thread(db_get_cleared_at, GIRLFRIEND_USER_ID)
-        directive = (
-            "Good morning! Send a cheerful, caring morning greeting to Lingling. "
-            "Remind her that Yuke wanted to make sure she wakes up with a smile, "
-            "wishing her an awesome day, reminding her to eat breakfast, and that Yuke is cheering for her! "
-            "Keep it warm, upbeat, and concise."
-        )
-        follow_ups = await _follow_up_directive()
-        if follow_ups:
-            directive += " " + follow_ups
+        if birthday:
+            directive = BIRTHDAY_MORNING_DIRECTIVE
+        else:
+            directive = (
+                "Good morning! Send a cheerful, caring morning greeting to Lingling. "
+                "Remind her that Yuke wanted to make sure she wakes up with a smile, "
+                "wishing her an awesome day, reminding her to eat breakfast, and that Yuke is cheering for her! "
+                "Keep it warm, upbeat, and concise."
+            )
+            follow_ups = await _follow_up_directive(now)
+            if follow_ups:
+                directive += " " + follow_ups
         msg = await _generate_scheduled_message(
             bot,
-            "good morning message for Ling",
+            "birthday message for Ling" if birthday else "good morning message for Ling",
             chat_id=GIRLFRIEND_USER_ID,
             # Empty: Ling did not send anything, so nothing is saved as her message.
             user_message="",
@@ -422,6 +440,13 @@ async def send_good_morning(bot: Bot) -> None:
         if msg is None or not await _ling_clear_cutoff_matches(clear_cutoff):
             return
         if not await _send_scheduled_to_ling(bot, msg):
+            return
+        if birthday:
+            logger.info("scheduled_message_sent operation=ling_birthday")
+            try:
+                await bot.send_message(chat_id=OWNER_USER_ID, text=BIRTHDAY_OWNER_REMINDER)
+            except Exception as exc:
+                logger.warning("birthday_reminder_failed exception_type=%s", type(exc).__name__)
             return
         logger.info("Good morning companion message sent! 🌅")
     except Exception as e:
