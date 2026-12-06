@@ -21,7 +21,7 @@ from functools import wraps
 from html import escape
 
 from telegram import Update, Bot
-from telegram.error import Conflict, Forbidden
+from telegram.error import BadRequest, Conflict, Forbidden, NetworkError
 from telegram.ext import (
     ApplicationBuilder,
     MessageHandler,
@@ -219,16 +219,39 @@ def split_for_telegram(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> list[str]
     return chunks
 
 
+# If the Mac sleeps (e.g. lid closed on battery) while a reply is being written,
+# the connection to Telegram is dead on wake and the first send times out. The
+# reply is already written and saved, so retry delivery instead of showing an error.
+SEND_ATTEMPTS = 4
+SEND_RETRY_DELAY_SECONDS = 3.0
+
+
+async def _deliver(send, *args, **kwargs):
+    """Call a Telegram send, retrying connection problems (not rejected requests)."""
+    for attempt in range(1, SEND_ATTEMPTS + 1):
+        try:
+            return await send(*args, **kwargs)
+        except BadRequest:
+            raise  # Telegram rejected the message itself; resending won't help.
+        except NetworkError as exc:  # includes TimedOut
+            if attempt == SEND_ATTEMPTS:
+                raise
+            logger.warning(
+                "telegram_send_retry attempt=%s exception_type=%s", attempt, type(exc).__name__
+            )
+            await asyncio.sleep(SEND_RETRY_DELAY_SECONDS * attempt)
+
+
 async def reply_text_in_chunks(message, text: str) -> None:
     """Reply with plain text, splitting it if it exceeds Telegram's message limit."""
     for chunk in split_for_telegram(text):
-        await message.reply_text(chunk)
+        await _deliver(message.reply_text, chunk)
 
 
 async def send_text_in_chunks(bot: Bot, chat_id: int, text: str) -> None:
     """Send plain text, splitting it if it exceeds Telegram's message limit."""
     for chunk in split_for_telegram(text):
-        await bot.send_message(chat_id=chat_id, text=chunk)
+        await _deliver(bot.send_message, chat_id=chat_id, text=chunk)
 
 
 # Telegram answers 403 Forbidden when Ling has blocked the bot, deleted the chat,

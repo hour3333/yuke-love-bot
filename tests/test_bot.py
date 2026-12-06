@@ -2633,3 +2633,62 @@ def test_normal_morning_has_no_birthday(monkeypatch):
 
     assert "BIRTHDAY" not in directive
     assert sent_to == [config.GIRLFRIEND_USER_ID]
+
+
+# ──────────────────────────────────────────────
+# Delivery survives the Mac sleeping mid-reply
+# ──────────────────────────────────────────────
+def test_reply_is_retried_after_a_network_timeout(monkeypatch):
+    import asyncio
+    import bot
+    from telegram.error import TimedOut
+
+    monkeypatch.setattr(bot, "SEND_RETRY_DELAY_SECONDS", 0)
+    message = MagicMock()
+    message.reply_text = AsyncMock(side_effect=[TimedOut(), TimedOut(), None])
+
+    asyncio.run(bot.reply_text_in_chunks(message, "hello ling"))
+
+    assert message.reply_text.await_count == 3
+
+
+def test_send_is_retried_after_a_network_error(monkeypatch):
+    import asyncio
+    import bot
+    from telegram.error import NetworkError
+
+    monkeypatch.setattr(bot, "SEND_RETRY_DELAY_SECONDS", 0)
+    tg = MagicMock()
+    tg.send_message = AsyncMock(side_effect=[NetworkError("connection reset"), None])
+
+    asyncio.run(bot.send_text_in_chunks(tg, config.GIRLFRIEND_USER_ID, "good morning"))
+
+    assert tg.send_message.await_count == 2
+
+
+def test_bad_request_is_not_retried(monkeypatch):
+    import asyncio
+    import bot
+    from telegram.error import BadRequest
+
+    monkeypatch.setattr(bot, "SEND_RETRY_DELAY_SECONDS", 0)
+    message = MagicMock()
+    message.reply_text = AsyncMock(side_effect=BadRequest("message is too long"))
+
+    with pytest.raises(BadRequest):
+        asyncio.run(bot.reply_text_in_chunks(message, "hello"))
+    assert message.reply_text.await_count == 1
+
+
+def test_delivery_gives_up_after_the_last_attempt(monkeypatch):
+    import asyncio
+    import bot
+    from telegram.error import TimedOut
+
+    monkeypatch.setattr(bot, "SEND_RETRY_DELAY_SECONDS", 0)
+    message = MagicMock()
+    message.reply_text = AsyncMock(side_effect=TimedOut())
+
+    with pytest.raises(TimedOut):
+        asyncio.run(bot.reply_text_in_chunks(message, "hello"))
+    assert message.reply_text.await_count == bot.SEND_ATTEMPTS
