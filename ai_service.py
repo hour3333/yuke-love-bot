@@ -870,6 +870,41 @@ def _history_contents(history_turns: List[Dict[str, str]]) -> List[Any]:
     ]
 
 
+# Memory categories worth following up on in messages the bot starts itself.
+FOLLOW_UP_CATEGORIES = frozenset({"plan", "event", "date", "promise", "problem", "concern", "request"})
+FOLLOW_UP_DAYS = 5
+FOLLOW_UP_LIMIT = 6
+
+
+async def build_follow_up_context(
+    user_id: int,
+    now: Optional[float] = None,
+    days: int = FOLLOW_UP_DAYS,
+    limit: int = FOLLOW_UP_LIMIT,
+) -> str:
+    """
+    Recent plans, events and worries someone mentioned, newest first, each with the
+    day it was said so the model can tell whether it is still ahead or already past.
+    Scheduled messages have no incoming text to search memory with, so this is how
+    they learn what to follow up on. Returns "" when there is nothing recent.
+    """
+    now = time.time() if now is None else now
+    since = now - days * 86400
+    memories = await asyncio.to_thread(db_get_long_term_memories, user_id, None, 300)
+    recent = [
+        m for m in memories
+        if m.get("category") in FOLLOW_UP_CATEGORIES
+        and m.get("content")
+        and since <= float(m.get("last_seen") or 0.0) <= now
+    ]
+    recent.sort(key=lambda m: float(m.get("last_seen") or 0.0), reverse=True)
+    lines = []
+    for m in recent[:limit]:
+        said = datetime.fromtimestamp(float(m["last_seen"]), TIMEZONE)
+        lines.append(f"- (mentioned {said:%a} {said.day} {said:%b}) {' '.join(str(m['content']).split())[:200]}")
+    return "\n".join(lines)
+
+
 async def build_media_contents(
     user_id: int,
     media_part: Any,

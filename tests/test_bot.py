@@ -2500,3 +2500,77 @@ def test_parse_photo_reply(text, expected):
     import bot
 
     assert bot.parse_photo_reply(text) == expected
+
+
+# ──────────────────────────────────────────────
+# Follow-ups: scheduled messages know what Ling told the bot recently
+# ──────────────────────────────────────────────
+def _seed_memory(category, key, content, at):
+    database.db_save_long_term_memory(
+        config.GIRLFRIEND_USER_ID, "lingling", category, key, content, created_at=at,
+    )
+
+
+def test_follow_up_context_lists_recent_plans_and_worries_only():
+    import asyncio
+
+    now = _pp_ts(2026, 12, 10, 15)
+    _seed_memory("plan", "calculus_exam", "has a calculus exam on Friday", now - 1 * 86400)
+    _seed_memory("problem", "sleep", "can't sleep well because of stress", now - 2 * 86400)
+    _seed_memory("preference", "favorite_food", "loves num banh chok", now - 3600)
+    _seed_memory("event", "old_trip", "went to Kampot", now - 20 * 86400)
+
+    text = asyncio.run(ai_service.build_follow_up_context(config.GIRLFRIEND_USER_ID, now=now))
+
+    assert "has a calculus exam on Friday" in text
+    assert "can't sleep well because of stress" in text
+    assert "(mentioned Wed 9 Dec)" in text
+    assert "num banh chok" not in text      # a preference, not something to follow up on
+    assert "Kampot" not in text             # too old
+
+
+def test_follow_up_context_is_empty_without_recent_items():
+    import asyncio
+
+    assert asyncio.run(ai_service.build_follow_up_context(config.GIRLFRIEND_USER_ID, now=time.time())) == ""
+
+
+def test_checkin_includes_follow_ups(monkeypatch):
+    import asyncio
+
+    now = _pp_ts(2026, 12, 10, 15)
+    msgs = [{"role": "user", "text": "hi", "created_at": now - 3 * 3600}]
+    bot, generate, telegram_bot = _setup_checkin(monkeypatch, msgs)
+    monkeypatch.setattr(bot, "build_follow_up_context", AsyncMock(return_value="- (mentioned Wed 9 Dec) has an exam"))
+
+    assert asyncio.run(bot.maybe_send_ling_checkin(telegram_bot, now=now)) is True
+    directive = generate.await_args.kwargs["system_directive"]
+    assert "has an exam" in directive
+    assert "how it went" in directive
+
+
+def test_checkin_still_sent_when_follow_ups_fail(monkeypatch):
+    import asyncio
+
+    now = _pp_ts(2026, 12, 10, 15)
+    msgs = [{"role": "user", "text": "hi", "created_at": now - 3 * 3600}]
+    bot, generate, telegram_bot = _setup_checkin(monkeypatch, msgs)
+    monkeypatch.setattr(bot, "build_follow_up_context", AsyncMock(side_effect=RuntimeError("db")))
+
+    assert asyncio.run(bot.maybe_send_ling_checkin(telegram_bot, now=now)) is True
+
+
+@pytest.mark.parametrize("job", ["send_good_morning", "send_good_night"])
+def test_morning_and_night_messages_include_follow_ups(monkeypatch, job):
+    import asyncio
+    import bot
+
+    generate = AsyncMock(return_value="good morning ling 🌸")
+    monkeypatch.setattr(bot, "generate_companion_response", generate)
+    monkeypatch.setattr(bot, "build_follow_up_context", AsyncMock(return_value="- (mentioned Wed 9 Dec) has an exam"))
+    tg = MagicMock()
+    tg.send_message = AsyncMock()
+
+    asyncio.run(getattr(bot, job)(tg))
+
+    assert "has an exam" in generate.await_args.kwargs["system_directive"]
